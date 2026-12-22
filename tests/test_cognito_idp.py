@@ -1,6 +1,8 @@
 import json
 import os
+import sys
 import unittest
+from unittest.mock import Mock, call, patch
 
 os.environ.setdefault(
     "JSII_RUNTIME_PACKAGE_CACHE_ROOT", os.path.expanduser("~/.jsii-package-cache")
@@ -8,11 +10,13 @@ os.environ.setdefault(
 
 from aws_cdk import (
     App,
+    ArnFormat,
     Environment,
+    Tags,
     aws_route53 as route53,
     aws_route53_targets as route53_targets,
 )
-from aws_cdk.assertions import Template
+from aws_cdk.assertions import Match, Template
 
 from cognito.cognito_domain import CognitoDomainStack, CognitoReplicaSesStack
 from cognito.cognito_stack import CognitoStack
@@ -28,6 +32,55 @@ from cognito.cognito_idp import (
 
 
 class DeploymentRoleTest(unittest.TestCase):
+    def test_runner_uses_existing_connection_and_workflow_job_webhook(self):
+        stack = CognitoStack(
+            App(), "Deployment", env=Environment(account="123456789012", region="us-east-2")
+        )
+        template = Template.from_stack(stack)
+        template.resource_count_is("AWS::CodeBuild::Project", 1)
+        template.resource_count_is("AWS::CodeBuild::SourceCredential", 0)
+        template.has_resource_properties("AWS::CodeBuild::Project", {
+            "Name": "cognito",
+            "Source": {
+                "Type": "GITHUB",
+                "Location": "https://github.com/4n6ir/cognito.git",
+                "Auth": {
+                    "Type": "CODECONNECTIONS",
+                    "Resource": {"Ref": "GitHubConnectionArn"},
+                },
+                "ReportBuildStatus": False,
+            },
+            "Environment": Match.object_like({
+                "Image": "aws/codebuild/standard:7.0",
+                "Type": "LINUX_CONTAINER",
+                "PrivilegedMode": False,
+            }),
+            "Triggers": {
+                "Webhook": True,
+                "FilterGroups": [[{"Type": "EVENT", "Pattern": "WORKFLOW_JOB_QUEUED"}]],
+            },
+        })
+        template.has_resource_properties("AWS::IAM::Role", {
+            "AssumeRolePolicyDocument": {
+                "Statement": Match.array_with([Match.object_like({
+                    "Principal": {"Service": "codebuild.amazonaws.com"},
+                })]),
+            },
+            "Policies": Match.array_with([Match.object_like({
+                "PolicyDocument": {
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": [
+                            "codeconnections:GetConnection",
+                            "codeconnections:GetConnectionToken",
+                            "codeconnections:UseConnection",
+                        ],
+                        "Resource": {"Ref": "GitHubConnectionArn"},
+                    }],
+                },
+            })]),
+        })
+
     def test_role_trusts_immutable_github_repository_identity(self):
         stack = CognitoStack(
             App(), "Deployment", env=Environment(account="123456789012", region="us-east-2")
@@ -42,7 +95,7 @@ class DeploymentRoleTest(unittest.TestCase):
         self.assertEqual(len(statements), 1)
         self.assertEqual(
             statements[0]["Condition"]["StringLike"]["token.actions.githubusercontent.com:sub"],
-            "repo:jblukach@84751182/cognito@1471137286:*",
+            "repo:4n6ir@70550522/cognito@1471137286:*",
         )
 
     def test_risk_reads_can_decrypt_only_through_regional_cognito(self):
@@ -72,6 +125,51 @@ class DeploymentRoleTest(unittest.TestCase):
 
 
 class CognitoClientTest(unittest.TestCase):
+    def test_confirmation_grants_dashboard_and_agent_but_not_beta(self):
+        stack = CognitoIdpStack(
+            App(), "Birthright",
+            ses_identity_arn="arn:aws:ses:us-east-1:123456789012:identity/auth.4n6ir.com",
+            ses_configuration_set="test-configuration-set",
+            env=Environment(account="123456789012", region="us-east-1"),
+        )
+        resources = Template.from_stack(stack).to_json()["Resources"]
+        groups = {
+            resource["Properties"]["GroupName"]
+            for resource in resources.values()
+            if resource["Type"] == "AWS::Cognito::UserPoolGroup"
+        }
+        self.assertEqual(groups, {"Dashboard", "Agent", "Beta"})
+        function = next(
+            resource for name, resource in resources.items()
+            if name.startswith("AssignDashboardBirthright")
+            and resource["Type"] == "AWS::Lambda::Function"
+        )
+        boto3 = Mock()
+        client = boto3.client.return_value
+        namespace = {}
+        with patch.dict(sys.modules, {"boto3": boto3}):
+            exec(function["Properties"]["Code"]["ZipFile"], namespace)
+        event = {
+            "triggerSource": "PostConfirmation_ConfirmSignUp",
+            "userPoolId": "pool-id",
+            "userName": "user-id",
+        }
+        self.assertIs(namespace["handler"](event, None), event)
+        self.assertEqual(
+            client.admin_add_user_to_group.call_args_list,
+            [
+                call(UserPoolId="pool-id", Username="user-id", GroupName=group)
+                for group in ("Dashboard", "Agent")
+            ],
+        )
+        client.reset_mock()
+        reset_event = {**event, "triggerSource": "PostConfirmation_ConfirmForgotPassword"}
+        self.assertIs(namespace["handler"](reset_event, None), reset_event)
+        client.admin_add_user_to_group.assert_not_called()
+        client.admin_add_user_to_group.side_effect = RuntimeError("group update failed")
+        with self.assertRaisesRegex(RuntimeError, "group update failed"):
+            namespace["handler"](event, None)
+
     def test_user_pool_requires_mfa_with_totp_and_verified_passkeys(self):
         app = App()
         stack = CognitoIdpStack(
@@ -165,9 +263,270 @@ class CognitoClientTest(unittest.TestCase):
         self.assertEqual(describe["Condition"]["StringEquals"], decrypt["Condition"]["StringEquals"])
 
 
+class RegistrationWafTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        stack = CognitoIdpStack(
+            App(), "Waf",
+            ses_identity_arn="arn:aws:ses:us-east-1:123456789012:identity/auth.4n6ir.com",
+            ses_configuration_set="test-configuration-set",
+            env=Environment(account="123456789012", region="us-east-1"),
+        )
+        cls.template = Template.from_stack(stack)
+        cls.acl = cls.template.to_json()["Resources"]["RegistrationWebAcl"]["Properties"]
+
+    def test_primary_pool_has_scoped_reputation_and_shared_ip_limits(self):
+        self.assertEqual(self.acl["Scope"], "REGIONAL")
+        self.assertEqual(self.acl["DefaultAction"], {"Allow": {}})
+        self.template.has_resource_properties("AWS::WAFv2::WebACLAssociation", {
+            "ResourceArn": {"Fn::GetAtt": ["UserPool", "Arn"]},
+            "WebACLArn": {"Fn::GetAtt": ["RegistrationWebAcl", "Arn"]},
+        })
+        reputation, *rate_rules = self.acl["Rules"]
+        self.assertEqual(reputation["OverrideAction"], {"None": {}})
+        managed = reputation["Statement"]["ManagedRuleGroupStatement"]
+        self.assertEqual(managed["Name"], "AWSManagedRulesAmazonIpReputationList")
+        self.assertEqual(managed["VendorName"], "AWS")
+        scopes = []
+        self.assertEqual([rule["Name"] for rule in rate_rules], [
+            "SignupRateLimit", "ResendCodeRateLimit",
+        ])
+        for rule in rate_rules:
+            self.assertEqual(rule["Action"], {"Block": {}})
+            rate = rule["Statement"]["RateBasedStatement"]
+            self.assertEqual(rate["Limit"], 10)
+            self.assertEqual(rate["EvaluationWindowSec"], 300)
+            self.assertEqual(rate["AggregateKeyType"], "IP")
+            self.assertNotIn("CustomKeys", rate)
+            self.assertNotIn("ForwardedIPConfig", rate)
+            scopes.append(rate["ScopeDownStatement"])
+        self.assertEqual(
+            managed["ScopeDownStatement"],
+            {"OrStatement": {"Statements": [
+                statement
+                for scope in scopes
+                for statement in scope["OrStatement"]["Statements"]
+            ]}},
+        )
+
+    def test_request_scopes_exclude_page_views_sign_in_and_mfa(self):
+        def matches(statement, method, path, operation):
+            if "OrStatement" in statement:
+                return any(matches(child, method, path, operation)
+                           for child in statement["OrStatement"]["Statements"])
+            if "AndStatement" in statement:
+                return all(matches(child, method, path, operation)
+                           for child in statement["AndStatement"]["Statements"])
+            byte_match = statement["ByteMatchStatement"]
+            self.assertEqual(byte_match["PositionalConstraint"], "EXACTLY")
+            field = byte_match["FieldToMatch"]
+            if "UriPath" in field:
+                value = path
+            elif "Method" in field:
+                value = method
+            else:
+                self.assertEqual(field, {
+                    "SingleHeader": {"Name": "x-amzn-cognito-operation-name"}
+                })
+                value = operation
+            return value == byte_match["SearchString"]
+
+        scopes = [
+            rule["Statement"]["RateBasedStatement"]["ScopeDownStatement"]
+            for rule in self.acl["Rules"][1:]
+        ]
+        for method, path, operation, expected in (
+            ("POST", "/signup", "", (True, False)),
+            ("GET", "/signup", "", (False, False)),
+            ("GET", "/resendcode", "", (False, True)),
+            ("POST", "/resendcode", "", (False, True)),
+            ("POST", "/signup/confirm/resend-code", "", (False, True)),
+            ("POST", "/", "SignUp", (True, False)),
+            ("POST", "/", "ResendConfirmationCode", (False, True)),
+            *[("POST", path, "", (False, False)) for path in (
+                "/login", "/confirm", "/confirmUser", "/signup/confirm", "/forgotPassword",
+                "/confirmforgotPassword", "/mfa", "/mfa/register",
+                "/passkeys/add", "/oauth2/token",
+            )],
+            *[("POST", "/", operation, (False, False)) for operation in (
+                "InitiateAuth", "RespondToAuthChallenge", "ConfirmSignUp",
+                "ForgotPassword", "AssociateSoftwareToken", "VerifySoftwareToken",
+            )],
+        ):
+            with self.subTest(method=method, path=path, operation=operation):
+                self.assertEqual(
+                    tuple(matches(scope, method, path, operation) for scope in scopes),
+                    expected,
+                )
+
+    def test_logging_keeps_blocked_and_counted_requests_without_sensitive_fields(self):
+        logging = next(iter(
+            self.template.find_resources("AWS::WAFv2::LoggingConfiguration").values()
+        ))["Properties"]
+        self.assertEqual(logging["LoggingFilter"], {
+            "DefaultBehavior": "DROP",
+            "Filters": [{
+                "Behavior": "KEEP",
+                "Requirement": "MEETS_ANY",
+                "Conditions": [
+                    {"ActionCondition": {"Action": "BLOCK"}},
+                    {"ActionCondition": {"Action": "COUNT"}},
+                ],
+            }],
+        })
+        self.assertEqual(logging["RedactedFields"], [
+            {"QueryString": {}},
+            *[{"SingleHeader": {"Name": name}}
+              for name in ("authorization", "cookie", "referer")],
+        ])
+        for resource in [self.acl, *self.acl["Rules"]]:
+            self.assertTrue(resource["VisibilityConfig"]["CloudWatchMetricsEnabled"])
+            self.assertFalse(resource["VisibilityConfig"]["SampledRequestsEnabled"])
+
+
+class UnconfirmedCleanupTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        stack = CognitoIdpStack(
+            App(), "Cleanup",
+            ses_identity_arn="arn:aws:ses:us-east-1:123456789012:identity/auth.4n6ir.com",
+            ses_configuration_set="test-configuration-set",
+            env=Environment(account="123456789012", region="us-east-1"),
+        )
+        cls.resources = Template.from_stack(stack).to_json()["Resources"]
+        cls.function_id = next(
+            name for name, resource in cls.resources.items()
+            if name.startswith("UnconfirmedUserCleanup")
+            and resource["Type"] == "AWS::Lambda::Function"
+        )
+        cls.function = cls.resources[cls.function_id]
+
+    def setUp(self):
+        self.client = Mock()
+        self.client.exceptions.UserNotFoundException = type(
+            "UserNotFoundException", (Exception,), {}
+        )
+        boto3 = Mock()
+        boto3.client.return_value = self.client
+        environment = patch.dict(os.environ, {"USER_POOL_ID": "pool-id"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        namespace = {}
+        with patch.dict(sys.modules, {
+            "boto3": boto3, "botocore": Mock(), "botocore.config": Mock(),
+        }):
+            exec(self.function["Properties"]["Code"]["ZipFile"], namespace)
+        self.handler = namespace["handler"]
+
+    def test_paginates_and_disables_before_deleting_only_unconfirmed_users(self):
+        self.client.get_paginator.return_value.paginate.return_value = [
+            {"Users": []},
+            {"Users": [
+                {"Username": "unfinished", "UserStatus": "UNCONFIRMED"},
+                {"Username": "confirmed", "UserStatus": "CONFIRMED"},
+                {"Username": "password-reset", "UserStatus": "FORCE_CHANGE_PASSWORD"},
+            ]},
+            {"Users": [
+                {"Username": "disabled", "UserStatus": "UNCONFIRMED", "Enabled": False},
+            ]},
+        ]
+        self.assertEqual(self.handler({}, None), {"deleted": 2})
+        self.client.get_paginator.assert_called_once_with("list_users")
+        self.client.get_paginator.return_value.paginate.assert_called_once_with(
+            UserPoolId="pool-id", Filter='cognito:user_status = "UNCONFIRMED"'
+        )
+        self.assertEqual(self.client.mock_calls[-4:], [
+            call.admin_disable_user(UserPoolId="pool-id", Username="unfinished"),
+            call.admin_delete_user(UserPoolId="pool-id", Username="unfinished"),
+            call.admin_disable_user(UserPoolId="pool-id", Username="disabled"),
+            call.admin_delete_user(UserPoolId="pool-id", Username="disabled"),
+        ])
+        self.client.admin_get_user.assert_not_called()
+
+    def test_already_removed_users_do_not_stop_cleanup(self):
+        self.client.get_paginator.return_value.paginate.return_value = [
+            {"Users": [
+                {"Username": username, "UserStatus": "UNCONFIRMED"}
+                for username in ("gone-before-disable", "gone-before-delete", "unfinished")
+            ]},
+        ]
+        missing = self.client.exceptions.UserNotFoundException
+        self.client.admin_disable_user.side_effect = [missing(), None, None]
+        self.client.admin_delete_user.side_effect = [missing(), None]
+        self.assertEqual(self.handler({}, None), {"deleted": 1})
+        self.assertEqual(self.client.admin_delete_user.call_args_list, [
+            call(UserPoolId="pool-id", Username="gone-before-delete"),
+            call(UserPoolId="pool-id", Username="unfinished"),
+        ])
+
+    def test_unexpected_disable_errors_fail_without_deleting(self):
+        self.client.get_paginator.return_value.paginate.return_value = [
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED"}]},
+        ]
+        self.client.admin_disable_user.side_effect = RuntimeError("access denied")
+        with self.assertRaisesRegex(RuntimeError, "access denied"):
+            self.handler({}, None)
+        self.client.admin_delete_user.assert_not_called()
+
+    def test_unexpected_delete_errors_fail_the_invocation(self):
+        self.client.get_paginator.return_value.paginate.return_value = [
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED"}]},
+        ]
+        self.client.admin_delete_user.side_effect = RuntimeError("service unavailable")
+        with self.assertRaisesRegex(RuntimeError, "service unavailable"):
+            self.handler({}, None)
+
+    def test_primary_schedule_and_permissions_are_scoped_to_the_pool(self):
+        properties = self.function["Properties"]
+        self.assertEqual(properties["Environment"]["Variables"]["USER_POOL_ID"], {"Ref": "UserPool"})
+        self.assertEqual(properties["Timeout"], 900)
+        self.assertEqual(properties["ReservedConcurrentExecutions"], 1)
+        rules = [
+            resource for resource in self.resources.values()
+            if resource["Type"] == "AWS::Events::Rule"
+        ]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]["Properties"]
+        self.assertEqual(rule["ScheduleExpression"], "cron(0 23 * * ? *)")
+        self.assertEqual(rule["State"], "ENABLED")
+        self.assertEqual(rule["Targets"][0]["Arn"], {"Fn::GetAtt": [self.function_id, "Arn"]})
+        role_id = properties["Role"]["Fn::GetAtt"][0]
+        statements = next(
+            resource["Properties"]["PolicyDocument"]["Statement"]
+            for resource in self.resources.values()
+            if resource["Type"] == "AWS::IAM::Policy"
+            and {"Ref": role_id} in resource["Properties"]["Roles"]
+        )
+        cognito = next(statement for statement in statements if "cognito-idp:ListUsers" in statement["Action"])
+        self.assertEqual(
+            set(cognito["Action"]),
+            {"cognito-idp:ListUsers", "cognito-idp:AdminDisableUser", "cognito-idp:AdminDeleteUser"},
+        )
+        self.assertEqual(cognito["Resource"], {"Fn::GetAtt": ["UserPool", "Arn"]})
+        self.assertNotIn("cognito-idp:AdminGetUser", json.dumps(statements))
+        key_use = next(statement for statement in statements if "kms:Decrypt" in statement["Action"])
+        self.assertEqual(key_use["Resource"], {"Fn::GetAtt": ["UserPoolEncryptionKey", "Arn"]})
+        self.assertEqual(
+            key_use["Condition"]["StringLike"]["kms:EncryptionContext:aws:cognito-idp:userpool-arn"],
+            {"Fn::GetAtt": ["UserPool", "Arn"]},
+        )
+        self.assertIn(
+            "cognito-idp.us-east-1.",
+            json.dumps(key_use["Condition"]["StringEquals"]["kms:ViaService"]),
+        )
+
+
 class LoggingAndIssuerTest(unittest.TestCase):
     def test_log_destinations_and_replica_issuer(self):
         app = App()
+        for key, value in (
+            ("Alias", "cognito"),
+            ("GitHub", "https://github.com/4n6ir/cognito"),
+            ("Org", "4n6ir.com"),
+        ):
+            Tags.of(app).add(
+                key, value, exclude_resource_types=["AWS::Cognito::UserPoolReplica"]
+            )
         primary_env = Environment(account="123456789012", region="us-east-1")
         replica_env = Environment(account="123456789012", region="us-west-2")
         primary = CognitoIdpStack(
@@ -195,6 +554,7 @@ class LoggingAndIssuerTest(unittest.TestCase):
         credentials = CognitoCredentialsStack(
             app, "Credentials", user_pool=primary.user_pool,
             updated_issuer=primary.updated_issuer,
+            primary_encryption_key=primary.encryption_key,
             replica_credentials_key=replica_configuration.credentials_key,
             env=primary_env, cross_region_references=True,
         )
@@ -229,6 +589,29 @@ class LoggingAndIssuerTest(unittest.TestCase):
             "arn:aws:ses:us-east-1:123456789012:identity/auth.4n6ir.com",
         )
         replica_resources = Template.from_stack(replica_configuration).to_json()["Resources"]
+        replica_properties = Template.from_stack(replica).to_json()["Resources"][
+            "UserPoolReplica"
+        ]["Properties"]
+        self.assertEqual(
+            replica_properties["UserPoolTagsAtCreate"],
+            {
+                "Alias": "cognito",
+                "Application": "4n6ir",
+                "Domain": "4n6ir.com",
+                "GitHub": "https://github.com/jblukach/cognito",
+                "Purpose": "CentralIdP",
+            },
+        )
+        self.assertEqual(
+            replica_resources["UserPoolReplicaConfiguration"]["Properties"]["UserPoolTags"],
+            {
+                "Alias": "cognito",
+                "Application": "4n6ir",
+                "GitHub": "https://github.com/4n6ir/cognito",
+                "Org": "4n6ir.com",
+                "Purpose": "CentralIdP",
+            },
+        )
         self.assertFalse(any(
             resource["Type"] == "AWS::Cognito::UserPoolRiskConfigurationAttachment"
             for resource in replica_resources.values()
@@ -289,8 +672,26 @@ class LoggingAndIssuerTest(unittest.TestCase):
         clients = Template.from_stack(credentials).find_resources(
             "AWS::Cognito::UserPoolClient"
         )
-        self.assertEqual(set(clients), {"EdgeAppClient"})
+        self.assertEqual(set(clients), {"EdgeAppClient", "AgentAppClient", "BetaAppClient"})
         edge = credential_resources["EdgeAppClient"]["Properties"]
+        self.assertEqual(edge["ClientName"], "Dashboard")
+        for project in ("Agent", "Beta"):
+            properties = clients[f"{project}AppClient"]["Properties"]
+            self.assertEqual(properties["ClientName"], project)
+            self.assertEqual(
+                properties["CallbackURLs"], [f"https://{project.lower()}.4n6ir.com/callback"]
+            )
+            self.assertEqual(
+                properties["LogoutURLs"], [f"https://{project.lower()}.4n6ir.com/"]
+            )
+            differences = {"ClientName", "CallbackURLs", "LogoutURLs"}
+            self.assertEqual(
+                {key: value for key, value in properties.items() if key not in differences},
+                {key: value for key, value in edge.items() if key not in differences},
+            )
+            session = credential_resources[f"{project}ClientSession"]["Properties"]
+            self.assertEqual(session["ClientId"], {"Ref": f"{project}AppClient"})
+            self.assertEqual(session["SSOSession"]["MaxValidityMinutes"], 15)
         self.assertTrue(edge["GenerateSecret"])
         self.assertIn("ALLOW_USER_AUTH", edge["ExplicitAuthFlows"])
         self.assertNotIn("ALLOW_REFRESH_TOKEN_AUTH", edge["ExplicitAuthFlows"])
@@ -314,38 +715,68 @@ class LoggingAndIssuerTest(unittest.TestCase):
         self.assertEqual(secret["Name"], "credentials")
         self.assertEqual(secret["ReplicaRegions"][0]["Region"], "us-west-2")
         secret_parts = secret["SecretString"]["Fn::Join"][1]
+        client_projects = {
+            "EdgeAppClient": "Dashboard",
+            "AgentAppClient": "Agent",
+            "BetaAppClient": "Beta",
+        }
+        rendered_parts = []
+        for part in secret_parts:
+            if isinstance(part, str):
+                rendered_parts.append(part)
+            elif "Ref" in part:
+                rendered_parts.append(f"{client_projects[part['Ref']]}-id")
+            else:
+                client_id, attribute = part["Fn::GetAtt"]
+                self.assertEqual(attribute, "ClientSecret")
+                rendered_parts.append(f"{client_projects[client_id]}-secret")
         self.assertEqual(
-            json.loads("".join(
-                part if isinstance(part, str) else (
-                    "client-id" if part == {"Ref": "EdgeAppClient"} else "client-secret"
-                )
-                for part in secret_parts
-            )),
-            {"Dashboard": {"CLIENT_ID": "client-id", "CLIENT_SECRET": "client-secret"}},
+            json.loads("".join(rendered_parts)),
+            {
+                project: {"CLIENT_ID": f"{project}-id", "CLIENT_SECRET": f"{project}-secret"}
+                for project in ("Dashboard", "Agent", "Beta")
+            },
         )
         self.assertIn({"Fn::GetAtt": ["EdgeAppClient", "ClientSecret"]}, secret_parts)
         self.assertNotIn("ClientSecret", json.dumps(credential_template.get("Outputs", {})))
-        for stack, region in ((credentials, "us-east-1"), (replica_configuration, "us-west-2")):
-            keys = Template.from_stack(stack).find_resources("AWS::KMS::Key")
-            key = next(value for name, value in keys.items() if name.startswith("CredentialsKey"))
-            policy = json.dumps(key["Properties"]["KeyPolicy"])
-            self.assertIn(f"secretsmanager.{region}.", policy)
-            self.assertIn(":secret:credentials-*", policy)
-            self.assertIn("kms:Decrypt", policy)
-            self.assertIn("accountdomains", policy)
+        for stack in (credentials, replica_configuration, replica_parameters):
+            Template.from_stack(stack).resource_count_is("AWS::KMS::Key", 0)
+            Template.from_stack(stack).resource_count_is("AWS::KMS::ReplicaKey", 0)
+        self.assertEqual(
+            secret["KmsKeyId"], credentials.resolve(primary.encryption_key.attr_arn)
+        )
+        self.assertEqual(
+            secret["ReplicaRegions"][0]["KmsKeyId"],
+            credentials.resolve(replica_key.replica_key.attr_arn),
+        )
+        self.assertIn(replica_configuration, credentials.dependencies)
         policies = Template.from_stack(credentials).find_resources("AWS::SecretsManager::ResourcePolicy")
         self.assertEqual(len(policies), 1)
         self.assertIn("secretsmanager:GetSecretValue", json.dumps(policies))
-        self.assertIn("accountdomains", json.dumps(policies))
+        shared_accounts = [
+            "/account/domains", "/account/agent", "/account/beta"
+        ]
+        secret_policy = next(iter(policies.values()))["Properties"]["ResourcePolicy"]
+        principals = secret_policy["Statement"][0]["Principal"]["AWS"]
+        self.assertEqual(len(principals), 3)
+        for account_parameter in shared_accounts:
+            parameter_id = next(
+                name for name, value in credential_template["Parameters"].items()
+                if value.get("Default") == account_parameter
+            )
+            self.assertIn(json.dumps({"Ref": parameter_id}), json.dumps(principals))
         for stack, region in (
             (credentials, "us-east-1"),
             (replica_parameters, "us-west-2"),
         ):
             template = Template.from_stack(stack).to_json()
-            domains_parameter = next(
-                name for name, value in template["Parameters"].items()
-                if value.get("Default") == "/account/domains"
-            )
+            account_parameters = [
+                next(
+                    name for name, value in template["Parameters"].items()
+                    if value.get("Default") == account_parameter
+                )
+                for account_parameter in shared_accounts
+            ]
             parameters = {
                 resource["Properties"]["Name"]: (name, resource["Properties"])
                 for name, resource in template["Resources"].items()
@@ -366,7 +797,10 @@ class LoggingAndIssuerTest(unittest.TestCase):
                 resource for resource in template["Resources"].values()
                 if resource["Type"] == "AWS::RAM::ResourceShare"
             )
-            self.assertEqual(share["Properties"]["Principals"], [{"Ref": domains_parameter}])
+            self.assertEqual(
+                share["Properties"]["Principals"],
+                [{"Ref": parameter} for parameter in account_parameters],
+            )
             self.assertEqual(set(share["DependsOn"]), {item[0] for item in parameters.values()})
             self.assertEqual(len(share["Properties"]["ResourceArns"]), 3)
             for parameter_id, _ in parameters.values():
@@ -381,12 +815,11 @@ class LoggingAndIssuerTest(unittest.TestCase):
             name for name, resource in credential_resources.items()
             if resource["Type"] == "AWS::SecretsManager::Secret"
         )
-        key_id = next(
-            name for name, resource in credential_resources.items()
-            if resource["Type"] == "AWS::KMS::Key" and name.startswith("CredentialsKey")
-        )
         self.assertEqual(primary_parameters["/cognito/secret"], {"Ref": secret_id})
-        self.assertEqual(primary_parameters["/cognito/encrypt"], {"Fn::GetAtt": [key_id, "Arn"]})
+        self.assertEqual(
+            primary_parameters["/cognito/encrypt"],
+            credentials.resolve(primary.encryption_key.attr_arn),
+        )
         replica_template = Template.from_stack(replica_parameters).to_json()
         replica_values = {
             resource["Properties"]["Name"]: resource["Properties"]["Value"]
@@ -397,7 +830,10 @@ class LoggingAndIssuerTest(unittest.TestCase):
         self.assertIn(":secretsmanager:us-west-2:", replica_secret_value)
         self.assertIn('"Fn::Select": [6, {"Fn::Split": [":"', replica_secret_value)
         self.assertIn(secret_id, replica_secret_value)
-        self.assertIn("CredentialsKey", json.dumps(replica_values["/cognito/encrypt"]))
+        self.assertEqual(
+            replica_values["/cognito/encrypt"],
+            replica_parameters.resolve(replica_key.replica_key.attr_arn),
+        )
         self.assertIn(credentials, replica_parameters.dependencies)
         self.assertIn(replica_configuration, replica_parameters.dependencies)
         for stack, resource_id, regions in (
@@ -409,6 +845,34 @@ class LoggingAndIssuerTest(unittest.TestCase):
                 statement["Sid"]: statement
                 for statement in key["Properties"]["KeyPolicy"]["Statement"]
             }
+            shared_decrypt = statements["AllowSharedCredentialsDecrypt"]
+            self.assertEqual(shared_decrypt["Action"], "kms:Decrypt")
+            self.assertEqual(len(shared_decrypt["Principal"]["AWS"]), 3)
+            self.assertEqual(
+                shared_decrypt["Condition"]["StringEquals"]["kms:ViaService"],
+                stack.resolve(f"secretsmanager.{stack.region}.{stack.url_suffix}"),
+            )
+            context = shared_decrypt["Condition"]["StringLike"][
+                "kms:EncryptionContext:SecretARN"
+            ]
+            self.assertEqual(
+                context,
+                stack.resolve(stack.format_arn(
+                    service="secretsmanager", resource="secret",
+                    resource_name="credentials-??????",
+                    arn_format=ArnFormat.COLON_RESOURCE_NAME,
+                )),
+            )
+            key_template = Template.from_stack(stack).to_json()
+            for account_parameter in shared_accounts:
+                parameter_id = next(
+                    name for name, value in key_template["Parameters"].items()
+                    if value.get("Default") == account_parameter
+                )
+                self.assertIn(
+                    json.dumps({"Ref": parameter_id}),
+                    json.dumps(shared_decrypt["Principal"]["AWS"]),
+                )
             for region in regions:
                 region_suffix = region.replace("-", "")
                 for prefix in ("AllowCognitoUserPoolEncryption", "AllowCognitoDescribeKey"):
@@ -434,6 +898,7 @@ class LoggingAndIssuerTest(unittest.TestCase):
             log_group_id = next(
                 name for name, resource in resources.items()
                 if resource["Type"] == "AWS::Logs::LogGroup"
+                and name.startswith("UserPoolSecurityLogs")
             )
             delivery = next(
                 resource for resource in resources.values()
@@ -532,6 +997,7 @@ class ManagedLoginFailoverTest(unittest.TestCase):
         credentials = CognitoCredentialsStack(
             app, "TestCredentials", user_pool=idp.user_pool,
             updated_issuer=idp.updated_issuer,
+            primary_encryption_key=idp.encryption_key,
             replica_credentials_key=replica_configuration.credentials_key,
             env=primary_env, cross_region_references=True,
         )
@@ -541,6 +1007,8 @@ class ManagedLoginFailoverTest(unittest.TestCase):
             hosted_zone=zone,
             user_pool=idp.user_pool,
             edge_client=credentials.edge_client,
+            agent_client=credentials.agent_client,
+            beta_client=credentials.beta_client,
             replica_configuration_stack=replica_configuration,
             env=primary_env,
             cross_region_references=True,
@@ -602,8 +1070,21 @@ class ManagedLoginFailoverTest(unittest.TestCase):
                 for key, resource in resources.items()
                 if resource["Type"] == "AWS::Cognito::ManagedLoginBranding"
             },
-            {"EdgeManagedLoginBranding"},
+            {"EdgeManagedLoginBranding", "AgentManagedLoginBranding", "BetaManagedLoginBranding"},
         )
+        for project, client in (
+            ("Agent", credentials.agent_client), ("Beta", credentials.beta_client)
+        ):
+            project_branding = resources[f"{project}ManagedLoginBranding"]
+            self.assertEqual(
+                project_branding["Properties"]["ClientId"],
+                stack.resolve(client.ref),
+            )
+            self.assertEqual(
+                project_branding["Properties"]["Settings"],
+                branding["Properties"]["Settings"],
+            )
+            self.assertFalse(project_branding["Properties"]["UseCognitoProvidedValues"])
         components = branding["Properties"]["Settings"][
             "components"
         ]

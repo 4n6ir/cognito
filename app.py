@@ -113,6 +113,7 @@ replica_configuration_stack = CognitoReplicaConfigurationStack(
 credentials_stack = CognitoCredentialsStack(app, "CognitoCredentialsStack",
     user_pool = idp_stack.user_pool,
     updated_issuer = idp_stack.updated_issuer,
+    primary_encryption_key = idp_stack.encryption_key,
     replica_credentials_key = replica_configuration_stack.credentials_key,
     env = cdk.Environment(
         account = account,
@@ -143,6 +144,8 @@ CognitoManagedLoginStack(app, "CognitoManagedLoginStack",
     hosted_zone = domain_stack.hostzone,
     user_pool = idp_stack.user_pool,
     edge_client = credentials_stack.edge_client,
+    agent_client = credentials_stack.agent_client,
+    beta_client = credentials_stack.beta_client,
     replica_configuration_stack = replica_configuration_stack,
     env = cdk.Environment(
         account = account,
@@ -154,8 +157,9 @@ CognitoManagedLoginStack(app, "CognitoManagedLoginStack",
     cross_region_references = True
 )
 
-cdk.Tags.of(app).add('Alias','cognito')
-cdk.Tags.of(app).add('Domain','4n6ir.com')
-cdk.Tags.of(app).add('GitHub','https://github.com/jblukach/cognito')
+# Replica creation tags are immutable; current tags use regional configuration.
+cdk.Tags.of(app).add('Alias', 'cognito', exclude_resource_types=['AWS::Cognito::UserPoolReplica'])
+cdk.Tags.of(app).add('GitHub', 'https://github.com/4n6ir/cognito', exclude_resource_types=['AWS::Cognito::UserPoolReplica'])
+cdk.Tags.of(app).add('Org', '4n6ir.com', exclude_resource_types=['AWS::Cognito::UserPoolReplica'])
 
 app.synth()

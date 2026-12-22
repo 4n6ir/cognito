@@ -14,6 +14,8 @@ from aws_cdk import (
     Validations,
     aws_certificatemanager as _acm,
     aws_cognito as _cognito,
+    aws_events as _events,
+    aws_events_targets as _event_targets,
     aws_iam as _iam,
     aws_kms as _kms,
     aws_lambda as _lambda,
@@ -23,6 +25,7 @@ from aws_cdk import (
     aws_route53_targets as _route53_targets,
     aws_secretsmanager as _secrets,
     aws_ssm as _ssm,
+    aws_wafv2 as _wafv2,
     custom_resources as _custom_resources,
 )
 from constructs import Construct
@@ -33,48 +36,19 @@ EMAIL_IDENTITY_DOMAIN = AUTH_DOMAIN
 EMAIL_FROM_ADDRESS = "no-reply@auth.4n6ir.com"
 REPLICA_REGION = "us-west-2"
 LOG_RETENTION = _logs.RetentionDays.THIRTEEN_MONTHS
-DOMAINS_ACCOUNT_PARAMETER = "/account/domains"
+SHARED_ACCOUNT_PARAMETERS = ("/account/domains", "/account/agent", "/account/beta")
 
 
-def _credentials_key(scope: Stack) -> _kms.Key:
-    domains_account = _ssm.StringParameter.value_for_string_parameter(
-        scope, DOMAINS_ACCOUNT_PARAMETER
-    )
-    key = _kms.Key(
-        scope,
-        "CredentialsKey",
-        description="Encrypts regional CloudFront Cognito credentials",
-        enable_key_rotation=True,
-        removal_policy=RemovalPolicy.RETAIN,
-    )
-    key.add_to_resource_policy(
-        _iam.PolicyStatement(
-            principals=[_iam.AccountPrincipal(domains_account)],
-            actions=["kms:Decrypt"],
-            resources=["*"],
-            conditions={
-                "StringEquals": {
-                    "kms:ViaService": f"secretsmanager.{scope.region}.{Aws.URL_SUFFIX}",
-                },
-                "StringLike": {
-                    "kms:EncryptionContext:SecretARN": scope.format_arn(
-                        service="secretsmanager", resource="secret",
-                        resource_name="credentials-*",
-                        arn_format=ArnFormat.COLON_RESOURCE_NAME,
-                    ),
-                },
-            },
-        )
-    )
-    return key
+def _credentials_accounts(scope: Stack) -> list[str]:
+    return [
+        _ssm.StringParameter.value_for_string_parameter(scope, name)
+        for name in SHARED_ACCOUNT_PARAMETERS
+    ]
 
 
 def _share_credentials_parameters(
     scope: Stack, secret_arn: str, key_arn: str, issuer: str
 ) -> None:
-    domains_account = _ssm.StringParameter.value_for_string_parameter(
-        scope, DOMAINS_ACCOUNT_PARAMETER
-    )
     parameters = [
         _ssm.StringParameter(
             scope,
@@ -93,14 +67,15 @@ def _share_credentials_parameters(
         scope,
         "CredentialsParameterShare",
         name="cognito-credentials",
-        principals=[domains_account],
+        principals=_credentials_accounts(scope),
         resource_arns=[parameter.parameter_arn for parameter in parameters],
     )
     for parameter in parameters:
         share.node.add_dependency(parameter)
 
 
-def _key_policy(account: str, regions: list[str]) -> dict:
+def _key_policy(scope: Stack, regions: list[str]) -> dict:
+    account = scope.account
     user_pool_arns = [
         f"arn:{Aws.PARTITION}:cognito-idp:{region}:{account}:userpool/*"
         for region in regions
@@ -112,7 +87,32 @@ def _key_policy(account: str, regions: list[str]) -> dict:
             "Principal": {"AWS": f"arn:{Aws.PARTITION}:iam::{account}:root"},
             "Action": "kms:*",
             "Resource": "*",
-        }
+        },
+        {
+            "Sid": "AllowSharedCredentialsDecrypt",
+            "Effect": "Allow",
+            "Principal": {
+                "AWS": [
+                    f"arn:{Aws.PARTITION}:iam::{shared_account}:root"
+                    for shared_account in _credentials_accounts(scope)
+                ],
+            },
+            "Action": "kms:Decrypt",
+            "Resource": "*",
+            "Condition": {
+                "StringEquals": {
+                    "kms:ViaService": f"secretsmanager.{scope.region}.{Aws.URL_SUFFIX}",
+                },
+                "StringLike": {
+                    "kms:EncryptionContext:SecretARN": scope.format_arn(
+                        service="secretsmanager",
+                        resource="secret",
+                        resource_name="credentials-??????",
+                        arn_format=ArnFormat.COLON_RESOURCE_NAME,
+                    ),
+                },
+            },
+        },
     ]
 
     for region, user_pool_arn in zip(regions, user_pool_arns):
@@ -184,6 +184,38 @@ def _key_policy(account: str, regions: list[str]) -> dict:
         )
 
     return {"Version": "2012-10-17", "Statement": statements}
+
+
+def _grant_user_pool_key(
+    function: _lambda.Function, key: _kms.CfnKey, user_pool_arn: str
+) -> None:
+    via_service = {
+        "kms:ViaService": f"cognito-idp.{Stack.of(function).region}.{Aws.URL_SUFFIX}",
+    }
+    function.add_to_role_policy(
+        _iam.PolicyStatement(
+            actions=[
+                "kms:Encrypt",
+                "kms:Decrypt",
+                "kms:ReEncrypt*",
+                "kms:GenerateDataKeyWithoutPlainText",
+            ],
+            resources=[key.attr_arn],
+            conditions={
+                "StringEquals": via_service,
+                "StringLike": {
+                    "kms:EncryptionContext:aws:cognito-idp:userpool-arn": user_pool_arn,
+                },
+            },
+        )
+    )
+    function.add_to_role_policy(
+        _iam.PolicyStatement(
+            actions=["kms:DescribeKey"],
+            resources=[key.attr_arn],
+            conditions={"StringEquals": via_service},
+        )
+    )
 
 
 def _add_log_delivery(
@@ -298,6 +330,58 @@ def _risk_configuration(ses_identity_arn: str) -> dict:
     }
 
 
+def _registration_requests(
+    paths: tuple[str, ...], operation: str, *, post_only: bool = False
+) -> list[_wafv2.CfnWebACL.StatementProperty]:
+    browser_requests = []
+    for path in paths:
+        browser = _wafv2.CfnWebACL.StatementProperty(
+            byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(uri_path={}),
+                positional_constraint="EXACTLY",
+                search_string=path,
+                text_transformations=[
+                    _wafv2.CfnWebACL.TextTransformationProperty(priority=0, type="URL_DECODE"),
+                    _wafv2.CfnWebACL.TextTransformationProperty(priority=1, type="NORMALIZE_PATH"),
+                ],
+            )
+        )
+        if post_only:
+            browser = _wafv2.CfnWebACL.StatementProperty(
+                and_statement=_wafv2.CfnWebACL.AndStatementProperty(
+                    statements=[
+                        browser,
+                        _wafv2.CfnWebACL.StatementProperty(
+                            byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                                field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(method={}),
+                                positional_constraint="EXACTLY",
+                                search_string="POST",
+                                text_transformations=[
+                                    _wafv2.CfnWebACL.TextTransformationProperty(priority=0, type="NONE")
+                                ],
+                            )
+                        )
+                    ]
+                )
+            )
+        browser_requests.append(browser)
+    return [
+        *browser_requests,
+        _wafv2.CfnWebACL.StatementProperty(
+            byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(
+                    single_header={"Name": "x-amzn-cognito-operation-name"}
+                ),
+                positional_constraint="EXACTLY",
+                search_string=operation,
+                text_transformations=[
+                    _wafv2.CfnWebACL.TextTransformationProperty(priority=0, type="NONE")
+                ],
+            )
+        ),
+    ]
+
+
 class CognitoIdpStack(Stack):
     def __init__(
         self,
@@ -316,7 +400,7 @@ class CognitoIdpStack(Stack):
             self,
             "UserPoolEncryptionKey",
             description="Multi-Region encryption key for the 4n6ir Cognito user pool",
-            key_policy=_key_policy(account, ["us-east-1", REPLICA_REGION]),
+            key_policy=_key_policy(self, ["us-east-1", REPLICA_REGION]),
             key_spec="SYMMETRIC_DEFAULT",
             key_usage="ENCRYPT_DECRYPT",
             multi_region=True,
@@ -337,11 +421,12 @@ class CognitoIdpStack(Stack):
                 "client = boto3.client('cognito-idp')\n"
                 "def handler(event, context):\n"
                 "    if event['triggerSource'] == 'PostConfirmation_ConfirmSignUp':\n"
-                "        client.admin_add_user_to_group(\n"
-                "            UserPoolId=event['userPoolId'],\n"
-                "            Username=event['userName'],\n"
-                "            GroupName='DashboardUsers',\n"
-                "        )\n"
+                "        for group in ('Dashboard', 'Agent'):\n"
+                "            client.admin_add_user_to_group(\n"
+                "                UserPoolId=event['userPoolId'],\n"
+                "                Username=event['userName'],\n"
+                "                GroupName=group,\n"
+                "            )\n"
                 "    return event\n"
             ),
         )
@@ -419,39 +504,119 @@ class CognitoIdpStack(Stack):
         user_pool.apply_removal_policy(RemovalPolicy.RETAIN)
         self.user_pool = user_pool
 
-        confirmation_lambda.add_to_role_policy(
-            _iam.PolicyStatement(
-                actions=[
-                    "kms:Encrypt",
-                    "kms:Decrypt",
-                    "kms:ReEncrypt*",
-                    "kms:GenerateDataKeyWithoutPlainText",
-                ],
-                resources=[encryption_key.attr_arn],
-                conditions={
-                    "StringEquals": {
-                        "kms:ViaService": f"cognito-idp.{self.region}.{Aws.URL_SUFFIX}",
-                    },
-                    "StringLike": {
-                        "kms:EncryptionContext:aws:cognito-idp:userpool-arn": (
-                            Stack.of(self).format_arn(
-                                service="cognito-idp", resource="userpool/*"
+        signup_requests = _registration_requests(("/signup",), "SignUp", post_only=True)
+        resend_requests = _registration_requests(
+            ("/signup/confirm/resend-code", "/resendcode"), "ResendConfirmationCode"
+        )
+        waf_rules = [
+            _wafv2.CfnWebACL.RuleProperty(
+                name="RegistrationIpReputation",
+                priority=0,
+                override_action=_wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                statement=_wafv2.CfnWebACL.StatementProperty(
+                    managed_rule_group_statement=_wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                        name="AWSManagedRulesAmazonIpReputationList",
+                        vendor_name="AWS",
+                        scope_down_statement=_wafv2.CfnWebACL.StatementProperty(
+                            or_statement=_wafv2.CfnWebACL.OrStatementProperty(
+                                statements=[*signup_requests, *resend_requests]
                             )
                         ),
-                    },
-                },
+                    )
+                ),
+                visibility_config=_wafv2.CfnWebACL.VisibilityConfigProperty(
+                    cloud_watch_metrics_enabled=True,
+                    sampled_requests_enabled=False,
+                    metric_name="RegistrationIpReputation",
+                ),
             )
+        ]
+        for priority, (name, requests) in enumerate(
+            (("SignupRateLimit", signup_requests), ("ResendCodeRateLimit", resend_requests)),
+            start=1,
+        ):
+            waf_rules.append(
+                _wafv2.CfnWebACL.RuleProperty(
+                    name=name,
+                    priority=priority,
+                    action=_wafv2.CfnWebACL.RuleActionProperty(block={}),
+                    statement=_wafv2.CfnWebACL.StatementProperty(
+                        rate_based_statement=_wafv2.CfnWebACL.RateBasedStatementProperty(
+                            aggregate_key_type="IP",
+                            limit=10,
+                            evaluation_window_sec=300,
+                            scope_down_statement=_wafv2.CfnWebACL.StatementProperty(
+                                or_statement=_wafv2.CfnWebACL.OrStatementProperty(
+                                    statements=requests
+                                )
+                            ),
+                        )
+                    ),
+                    visibility_config=_wafv2.CfnWebACL.VisibilityConfigProperty(
+                        cloud_watch_metrics_enabled=True,
+                        sampled_requests_enabled=False,
+                        metric_name=name,
+                    ),
+                )
+            )
+        registration_waf = _wafv2.CfnWebACL(
+            self,
+            "RegistrationWebAcl",
+            scope="REGIONAL",
+            default_action=_wafv2.CfnWebACL.DefaultActionProperty(allow={}),
+            rules=waf_rules,
+            visibility_config=_wafv2.CfnWebACL.VisibilityConfigProperty(
+                cloud_watch_metrics_enabled=True,
+                sampled_requests_enabled=False,
+                metric_name="CognitoRegistration",
+            ),
         )
-        confirmation_lambda.add_to_role_policy(
-            _iam.PolicyStatement(
-                actions=["kms:DescribeKey"],
-                resources=[encryption_key.attr_arn],
-                conditions={
-                    "StringEquals": {
-                        "kms:ViaService": f"cognito-idp.{self.region}.{Aws.URL_SUFFIX}",
-                    },
-                },
-            )
+        _wafv2.CfnWebACLAssociation(
+            self,
+            "RegistrationWebAclAssociation",
+            resource_arn=user_pool.attr_arn,
+            web_acl_arn=registration_waf.attr_arn,
+        )
+        waf_logs = _logs.LogGroup(
+            self,
+            "RegistrationWafLogs",
+            log_group_name=f"aws-waf-logs-{self.stack_name}-registration",
+            retention=_logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        _wafv2.CfnLoggingConfiguration(
+            self,
+            "RegistrationWafLogging",
+            resource_arn=registration_waf.attr_arn,
+            log_destination_configs=[waf_logs.log_group_arn],
+            logging_filter={
+                "DefaultBehavior": "DROP",
+                "Filters": [{
+                    "Behavior": "KEEP",
+                    "Requirement": "MEETS_ANY",
+                    "Conditions": [
+                        {"ActionCondition": {"Action": action}}
+                        for action in ("BLOCK", "COUNT")
+                    ],
+                }],
+            },
+            redacted_fields=[
+                _wafv2.CfnLoggingConfiguration.FieldToMatchProperty(query_string={}),
+                *[
+                    _wafv2.CfnLoggingConfiguration.FieldToMatchProperty(
+                        single_header={"Name": name}
+                    )
+                    for name in ("authorization", "cookie", "referer")
+                ],
+            ],
+        )
+        CfnOutput(self, "RegistrationWebAclArn", value=registration_waf.attr_arn)
+        CfnOutput(self, "RegistrationWafLogGroup", value=waf_logs.log_group_name)
+
+        _grant_user_pool_key(
+            confirmation_lambda,
+            encryption_key,
+            self.format_arn(service="cognito-idp", resource="userpool/*"),
         )
 
         confirmation_lambda.add_permission(
@@ -461,12 +626,96 @@ class CognitoIdpStack(Stack):
             source_account=account,
         )
 
+        cleanup_logs = _logs.LogGroup(
+            self,
+            "UnconfirmedUserCleanupLogs",
+            retention=_logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        cleanup = _lambda.Function(
+            self,
+            "UnconfirmedUserCleanup",
+            runtime=_lambda.Runtime.PYTHON_3_13,
+            handler="index.handler",
+            timeout=Duration.minutes(15),
+            reserved_concurrent_executions=1,
+            retry_attempts=2,
+            max_event_age=Duration.hours(2),
+            log_group=cleanup_logs,
+            environment={"USER_POOL_ID": user_pool.ref},
+            code=_lambda.Code.from_inline(
+                "import logging\n"
+                "import os\n"
+                "import boto3\n"
+                "from botocore.config import Config\n"
+                "client = boto3.client('cognito-idp', config=Config(\n"
+                "    retries={'mode': 'standard', 'max_attempts': 8},\n"
+                "))\n"
+                "logger = logging.getLogger(__name__)\n"
+                "logger.setLevel(logging.INFO)\n"
+                "def handler(event, context):\n"
+                "    pool_id = os.environ['USER_POOL_ID']\n"
+                "    usernames = [\n"
+                "        user['Username']\n"
+                "        for page in client.get_paginator('list_users').paginate(\n"
+                "            UserPoolId=pool_id,\n"
+                "            Filter='cognito:user_status = \"UNCONFIRMED\"',\n"
+                "        )\n"
+                "        for user in page['Users']\n"
+                "        if user['UserStatus'] == 'UNCONFIRMED'\n"
+                "    ]\n"
+                "    deleted = 0\n"
+                "    for username in usernames:\n"
+                "        try:\n"
+                "            client.admin_disable_user(UserPoolId=pool_id, Username=username)\n"
+                "            client.admin_delete_user(UserPoolId=pool_id, Username=username)\n"
+                "        except client.exceptions.UserNotFoundException:\n"
+                "            logger.info('Skipped an already deleted user')\n"
+                "            continue\n"
+                "        deleted += 1\n"
+                "    logger.info('Deleted %s unconfirmed users', deleted)\n"
+                "    return {'deleted': deleted}\n"
+            ),
+        )
+        cleanup.add_to_role_policy(
+            _iam.PolicyStatement(
+                actions=[
+                    "cognito-idp:ListUsers",
+                    "cognito-idp:AdminDisableUser",
+                    "cognito-idp:AdminDeleteUser",
+                ],
+                resources=[user_pool.attr_arn],
+            )
+        )
+        _grant_user_pool_key(cleanup, encryption_key, user_pool.attr_arn)
+        _events.Rule(
+            self,
+            "UnconfirmedUserCleanupSchedule",
+            schedule=_events.Schedule.cron(minute="0", hour="23"),
+            enabled=True,
+            targets=[_event_targets.LambdaFunction(cleanup)],
+        )
+
         _cognito.CfnUserPoolGroup(
             self,
-            "DashboardUsersGroup",
+            "DashboardGroup",
             user_pool_id=user_pool.ref,
-            group_name="DashboardUsers",
+            group_name="Dashboard",
             description="Birthright access for self-registered dashboard users",
+        )
+        _cognito.CfnUserPoolGroup(
+            self,
+            "AgentGroup",
+            user_pool_id=user_pool.ref,
+            group_name="Agent",
+            description="Birthright access for self-registered Agent users",
+        )
+        _cognito.CfnUserPoolGroup(
+            self,
+            "BetaGroup",
+            user_pool_id=user_pool.ref,
+            group_name="Beta",
+            description="Explicitly granted access to Beta",
         )
 
         session_tracking = _cognito.CfnUserPoolSessionConfigurationAttachment(
@@ -526,13 +775,11 @@ class CognitoReplicaKeyStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        account = Stack.of(self).account
-
         replica_key = _kms.CfnReplicaKey(
             self,
             "UserPoolEncryptionKeyReplica",
             primary_key_arn=primary_encryption_key.attr_arn,
-            key_policy=_key_policy(account, ["us-east-1", REPLICA_REGION]),
+            key_policy=_key_policy(self, ["us-east-1", REPLICA_REGION]),
             description="Replica KMS key for the 4n6ir Cognito user pool",
         )
         replica_key.apply_removal_policy(RemovalPolicy.RETAIN)
@@ -563,8 +810,12 @@ class CognitoReplicaStack(Stack):
             "UserPoolReplica",
             user_pool_id=primary_user_pool.ref,
             region_name=REPLICA_REGION,
+            # These creation tags must match the deployed registration.
             user_pool_tags_at_create={
+                "Alias": "cognito",
                 "Application": "4n6ir",
+                "Domain": "4n6ir.com",
+                "GitHub": "https://github.com/jblukach/cognito",
                 "Purpose": "CentralIdP",
             },
         )
@@ -590,7 +841,9 @@ class CognitoReplicaConfigurationStack(Stack):
 
         self.add_stack_dependency(replica_key_stack)
         self.add_stack_dependency(replica_registration_stack)
-        self.credentials_key = _credentials_key(self)
+        self.credentials_key = _kms.Key.from_key_arn(
+            self, "CredentialsKey", replica_key_stack.replica_key.attr_arn
+        )
         regional_configuration = (
             _cognito.CfnUserPoolRegionalConfigurationAttachment(
                 self,
@@ -692,63 +945,73 @@ class CognitoCredentialsStack(Stack):
         *,
         user_pool: _cognito.CfnUserPool,
         updated_issuer: str,
+        primary_encryption_key: _kms.CfnKey,
         replica_credentials_key: _kms.IKey,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        domains_account = _ssm.StringParameter.value_for_string_parameter(
-            self, DOMAINS_ACCOUNT_PARAMETER
-        )
-        edge_client = _cognito.CfnUserPoolClient(
-            self,
-            "EdgeAppClient",
-            user_pool_id=user_pool.ref,
-            client_name="DashboardEdge",
-            generate_secret=True,
-            explicit_auth_flows=["ALLOW_USER_AUTH"],
-            allowed_o_auth_flows=["code"],
-            allowed_o_auth_flows_user_pool_client=True,
-            allowed_o_auth_scopes=["openid", "email", "profile"],
-            callback_ur_ls=[
-                "https://4n6ir.com/callback",
-                "https://www.4n6ir.com/callback",
-            ],
-            logout_ur_ls=["https://4n6ir.com/", "https://www.4n6ir.com/"],
-            supported_identity_providers=["COGNITO"],
-            enable_token_revocation=True,
-            prevent_user_existence_errors="ENABLED",
-            access_token_validity=15,
-            id_token_validity=15,
-            refresh_token_validity=1,
-            token_validity_units=_cognito.CfnUserPoolClient.TokenValidityUnitsProperty(
-                access_token="minutes", id_token="minutes", refresh_token="days"
+        self.add_stack_dependency(Stack.of(replica_credentials_key))
+        clients: dict[str, _cognito.CfnUserPoolClient] = {}
+        for project, client_id, session_id, origins in (
+            (
+                "Dashboard", "EdgeAppClient", "EdgeClientSession",
+                ("https://4n6ir.com", "https://www.4n6ir.com"),
             ),
-            refresh_token_rotation=(
-                _cognito.CfnUserPoolClient.RefreshTokenRotationProperty(
-                    feature="ENABLED", retry_grace_period_seconds=5
-                )
-            ),
-        )
-        self.edge_client = edge_client
-        edge_session = _cognito.CfnUserPoolClientSessionConfigurationAttachment(
-            self,
-            "EdgeClientSession",
-            user_pool_id=user_pool.ref,
-            client_id=edge_client.ref,
-            sso_session=(
-                _cognito.CfnUserPoolClientSessionConfigurationAttachment.SSOSessionProperty(
-                    max_validity_minutes=15
-                )
-            ),
-        )
-        Validations.of(edge_session).acknowledge(
-            Acknowledgment(
-                id="CloudFormation-Validate::F3006",
-                reason="The Cognito session resource is live in CloudFormation; CDK's bundled schema is stale.",
+            ("Agent", "AgentAppClient", "AgentClientSession", ("https://agent.4n6ir.com",)),
+            ("Beta", "BetaAppClient", "BetaClientSession", ("https://beta.4n6ir.com",)),
+        ):
+            client = _cognito.CfnUserPoolClient(
+                self,
+                client_id,
+                user_pool_id=user_pool.ref,
+                client_name=project,
+                generate_secret=True,
+                explicit_auth_flows=["ALLOW_USER_AUTH"],
+                allowed_o_auth_flows=["code"],
+                allowed_o_auth_flows_user_pool_client=True,
+                allowed_o_auth_scopes=["openid", "email", "profile"],
+                callback_ur_ls=[f"{origin}/callback" for origin in origins],
+                logout_ur_ls=[f"{origin}/" for origin in origins],
+                supported_identity_providers=["COGNITO"],
+                enable_token_revocation=True,
+                prevent_user_existence_errors="ENABLED",
+                access_token_validity=15,
+                id_token_validity=15,
+                refresh_token_validity=1,
+                token_validity_units=_cognito.CfnUserPoolClient.TokenValidityUnitsProperty(
+                    access_token="minutes", id_token="minutes", refresh_token="days"
+                ),
+                refresh_token_rotation=(
+                    _cognito.CfnUserPoolClient.RefreshTokenRotationProperty(
+                        feature="ENABLED", retry_grace_period_seconds=5
+                    )
+                ),
             )
+            clients[project] = client
+            session = _cognito.CfnUserPoolClientSessionConfigurationAttachment(
+                self,
+                session_id,
+                user_pool_id=user_pool.ref,
+                client_id=client.ref,
+                sso_session=(
+                    _cognito.CfnUserPoolClientSessionConfigurationAttachment.SSOSessionProperty(
+                        max_validity_minutes=15
+                    )
+                ),
+            )
+            Validations.of(session).acknowledge(
+                Acknowledgment(
+                    id="CloudFormation-Validate::F3006",
+                    reason="The Cognito session resource is live in CloudFormation; CDK's bundled schema is stale.",
+                )
+            )
+        self.edge_client = clients["Dashboard"]
+        self.agent_client = clients["Agent"]
+        self.beta_client = clients["Beta"]
+        key = _kms.Key.from_key_arn(
+            self, "CredentialsKey", primary_encryption_key.attr_arn
         )
-        key = _credentials_key(self)
         credentials = _secrets.Secret(
             self,
             "Credentials",
@@ -757,10 +1020,11 @@ class CognitoCredentialsStack(Stack):
             removal_policy=RemovalPolicy.RETAIN,
             secret_string_value=SecretValue.unsafe_plain_text(
                 self.to_json_string({
-                    "Dashboard": {
-                        "CLIENT_ID": edge_client.ref,
-                        "CLIENT_SECRET": edge_client.attr_client_secret,
-                    },
+                    project: {
+                        "CLIENT_ID": client.ref,
+                        "CLIENT_SECRET": client.attr_client_secret,
+                    }
+                    for project, client in clients.items()
                 })
             ),
             replica_regions=[
@@ -772,7 +1036,10 @@ class CognitoCredentialsStack(Stack):
         )
         credentials.add_to_resource_policy(
             _iam.PolicyStatement(
-                principals=[_iam.AccountPrincipal(domains_account)],
+                principals=[
+                    _iam.AccountPrincipal(account)
+                    for account in _credentials_accounts(self)
+                ],
                 actions=["secretsmanager:GetSecretValue"],
                 resources=["*"],
             )
@@ -798,6 +1065,7 @@ class CognitoReplicaCredentialsParametersStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
+        self.add_stack_dependency(Stack.of(replica_credentials_key))
         replica_secret_arn = self.format_arn(
             service="secretsmanager",
             resource="secret",
@@ -818,6 +1086,8 @@ class CognitoManagedLoginStack(Stack):
         hosted_zone: _route53.IHostedZone,
         user_pool: _cognito.CfnUserPool,
         edge_client: _cognito.CfnUserPoolClient,
+        agent_client: _cognito.CfnUserPoolClient,
+        beta_client: _cognito.CfnUserPoolClient,
         replica_configuration_stack: CognitoReplicaConfigurationStack,
         **kwargs,
     ) -> None:
@@ -966,6 +1236,16 @@ class CognitoManagedLoginStack(Stack):
         )
         branding.add_resource_dependency(primary_domain)
         health_check.node.add_dependency(branding)
+        for project, client in (("Agent", agent_client), ("Beta", beta_client)):
+            project_branding = _cognito.CfnManagedLoginBranding(
+                self,
+                f"{project}ManagedLoginBranding",
+                user_pool_id=user_pool.ref,
+                client_id=client.ref,
+                use_cognito_provided_values=False,
+                settings=branding.settings,
+            )
+            project_branding.add_resource_dependency(primary_domain)
 
         CfnOutput(self, "HostedLoginUrl", value=f"https://{AUTH_DOMAIN}")
         CfnOutput(self, "FailoverHealthCheckId", value=health_check.health_check_id)

@@ -1,5 +1,8 @@
 from aws_cdk import (
+    CfnOutput,
+    CfnParameter,
     Stack,
+    aws_codebuild as _codebuild,
     aws_iam as _iam
 )
 
@@ -11,6 +14,53 @@ class CognitoStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
 
         account = Stack.of(self).account
+
+        connection = CfnParameter(
+            self, 'GitHubConnectionArn',
+            type='String',
+            description='ARN of the existing GitHub CodeConnections connection',
+        )
+        runner_role = _iam.Role(
+            self, 'GitHubRunnerRole',
+            assumed_by=_iam.ServicePrincipal('codebuild.amazonaws.com'),
+            inline_policies={
+                'Connection': _iam.PolicyDocument(statements=[_iam.PolicyStatement(
+                    actions=[
+                        'codeconnections:GetConnection',
+                        'codeconnections:GetConnectionToken',
+                        'codeconnections:UseConnection',
+                    ],
+                    resources=[connection.value_as_string],
+                )]),
+            },
+        )
+        runner = _codebuild.Project(
+            self, 'GitHubRunner',
+            project_name='cognito',
+            role=runner_role,
+            source=_codebuild.Source.git_hub(
+                owner='4n6ir',
+                repo='cognito',
+                webhook=True,
+                report_build_status=False,
+                webhook_filters=[
+                    _codebuild.FilterGroup.in_event_of(
+                        _codebuild.EventAction.WORKFLOW_JOB_QUEUED
+                    ),
+                ],
+            ),
+            environment=_codebuild.BuildEnvironment(
+                build_image=_codebuild.LinuxBuildImage.STANDARD_7_0,
+            ),
+        )
+        runner_resource = runner.node.default_child
+        if not isinstance(runner_resource, _codebuild.CfnProject):
+            raise TypeError('GitHubRunner must have a CodeBuild project resource')
+        runner_resource.add_property_override('Source.Auth', {
+            'Type': 'CODECONNECTIONS',
+            'Resource': connection.value_as_string,
+        })
+        CfnOutput(self, 'GitHubRunnerProjectName', value=runner.project_name)
 
         provider = _iam.OpenIdConnectProvider(
             self, 'provider',
@@ -25,11 +75,12 @@ class CognitoStack(Stack):
             assumed_by = _iam.WebIdentityPrincipal(provider.open_id_connect_provider_arn).with_conditions(
                 {
                     "StringLike": {
-                        "token.actions.githubusercontent.com:sub": "repo:jblukach@84751182/cognito@1471137286:*"
+                        "token.actions.githubusercontent.com:sub": "repo:4n6ir@70550522/cognito@1471137286:*"
                     }
                 }
             )
         )
+        CfnOutput(self, 'GitHubActionsRoleArn', value=github.role_arn)
 
         github.add_managed_policy(
             _iam.ManagedPolicy.from_aws_managed_policy_name(

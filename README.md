@@ -2,8 +2,8 @@
 
 This CDK app creates a Cognito Plus user pool in `us-east-1`, with a replica
 in `us-west-2` and Managed Login v2 at `auth.4n6ir.com`. It also configures
-regional SES identities, security logs, and a confidential app client for the
-Lambda@Edge integration.
+regional SES identities, security logs, and confidential app clients for the
+Dashboard, Agent, and Beta integrations.
 
 ## Authentication
 
@@ -17,25 +17,27 @@ Lambda@Edge integration.
   using this configuration. Cognito can issue tokens on a new user's first
   sign-in after email confirmation, before an authenticator is enrolled.
   See [Cognito MFA behavior](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-settings-mfa.html).
-- Existing users can register a passkey on Cognito's Managed Login
+- Users can register a passkey on Cognito's Managed Login
   `/passkeys/add` page after signing in. The application must link or redirect
   them there with an active Managed Login session, its client ID, registered
   redirect URI, and required OAuth parameters. See
   [AWS passkey registration guidance](https://repost.aws/knowledge-center/cognito-passwordless-authentication).
-- Existing email-OTP users need a password and an authenticator or a registered
-  passkey. Plan their migration before deployment. Have a verified
-  administrator recovery process for lost authenticators; Cognito supports
+- Have a verified administrator recovery process for lost authenticators.
+  Cognito supports
   [resetting a TOTP token](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminDeleteSoftwareToken.html).
-- Confirmed self-registrations are added to the `DashboardUsers` group. Future
-  applications should use their own groups or scopes for authorization rather
-  than treating dashboard membership as access to every application.
+- Confirmed self-registrations are added to both `Dashboard` and
+  `Agent`: Dashboard and Agent are birthright access. `Beta` membership
+  must be explicitly granted by an administrator; sign-up never grants it.
   The post-confirmation function can use the user pool's KMS key only through
   Cognito. After a failed confirmation trigger, check whether the user was
   confirmed without group membership and repair the membership if needed.
-- The confidential `DashboardEdge` client uses the OAuth authorization-code
-  flow, refresh token rotation, and the `openid`, `email`, and `profile`
-  scopes. Its callbacks are `/callback` and its sign-out URLs are `/` on both
-  `https://4n6ir.com` and `https://www.4n6ir.com`.
+- The confidential `Dashboard`, `Agent`, and `Beta` clients use the OAuth
+  authorization-code flow, refresh token rotation, and the `openid`, `email`, and `profile`
+  scopes. Callbacks are `/callback` and sign-out URLs are `/` on these origins:
+  - Dashboard: `https://4n6ir.com` and `https://www.4n6ir.com`.
+  - Agent: `https://agent.4n6ir.com`.
+  - Beta: `https://beta.4n6ir.com`.
+
 - Access and ID tokens last 15 minutes; refresh tokens last one day. Managed
   Login SSO can be silently reused for 15 minutes after authentication. A
   refresh token can still renew tokens during its lifetime.
@@ -43,22 +45,44 @@ Lambda@Edge integration.
   sessions per user. New sign-ins can evict the least recently used session.
   Administrators can list and revoke individual sessions with Cognito APIs;
   the application must implement its own session-management interface.
-- The custom domain requires TLS 1.3. Older clients without TLS 1.3 cannot
-  connect.
+- The custom domain requires TLS 1.3.
 
 The Lambda@Edge integration must redirect unauthenticated requests to Managed
-Login using the confidential `DashboardEdge` client ID, use PKCE, and validate
+Login using the appropriate confidential app client ID, use PKCE, and validate
 token signatures, issuer, expiration, token use, and client ID. It must use the
 client secret from Secrets Manager when exchanging the authorization code at
 the OAuth token endpoint; never expose the secret in a browser. Use the token
 endpoint to refresh rotated tokens; `REFRESH_TOKEN_AUTH` is not enabled. Tokens
 from both Regions use the updated issuer for the primary Region.
 
+Dashboard is the initial landing application. Its tiles and the Agent/Beta
+applications are outside this repository. Each linked application must use its
+own OAuth flow and validate its own client ID, rather than accepting Dashboard
+tokens as its own. Managed Login can reuse the browser's Cognito SSO session
+within the configured 15-minute window. Applications must enforce their
+corresponding `cognito:groups` membership on protected requests; hiding a tile
+is not authorization, and an app client alone does not restrict which pool
+users can authenticate. In particular, Beta must reject users without
+`Beta`, even if they can authenticate with Cognito.
+
+Grant or revoke Beta membership administratively in the primary Region. Users
+must obtain fresh tokens to see updated group claims; issued tokens retain
+their claims until expiry.
+
 The replicated `credentials` Secrets Manager secret contains project-labeled
-credentials in the form
-`{"Dashboard":{"CLIENT_ID":"...","CLIENT_SECRET":"..."}}`. The Dashboard
-integration must select `Dashboard` before reading these fields. Add future
-project entries to the CDK-managed secret; manual changes may be overwritten
+credentials in this form:
+
+```json
+{
+  "Dashboard": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
+  "Agent": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
+  "Beta": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."}
+}
+```
+
+Each integration must select its project before reading these fields. All three
+clients have matching Managed Login branding. Add future project entries to
+the CDK-managed secret; manual changes may be overwritten
 by stack updates. All projects in this secret are readable together, not
 independently. Cognito replicates the client configuration and secret to the
 replica pool as well.
@@ -67,17 +91,27 @@ Each Region has three advanced String parameters: `/cognito/secret` contains the
 regional secret ARN, `/cognito/encrypt` contains the regional KMS key ARN, and
 the non-secret `/cognito/issuer` contains the primary pool's `UpdatedIssuer`.
 The issuer is identical in both Regions, including during failover.
-Each regional RAM share grants access to those parameters only to the account
-in that Region's `/account/domains` parameter. Both account parameters must
-contain the same account ID. The secret's resource policy and the regional
-KMS key policies separately delegate secret reads and decrypt to that account.
-The destination account must grant its edge execution role `ssm:GetParameter`
-for the shared parameter ARNs, `secretsmanager:GetSecretValue` for the
+Each regional RAM share grants access to those parameters to the Domains,
+Agent, and Beta accounts identified by `/account/domains`, `/account/agent`,
+and `/account/beta` in that Region. Each parameter must contain the same
+corresponding account ID in both Regions. The secret's resource policy and the
+regional KMS key policies separately delegate secret reads and decrypt to
+all three accounts. Each destination account must grant its execution role
+`ssm:GetParameter` for the shared parameter ARNs, `secretsmanager:GetSecretValue` for the
 regional secret ARNs, and `kms:Decrypt` for the regional key ARNs. Discover
 shared parameters with `aws ssm describe-parameters --shared` in each Region;
 cross-account `GetParameter` requires the full parameter ARN, not its name.
 Accept the RAM invitations if required by the organization configuration.
-Restrict secret and key delegation to the role when its ARN is known.
+Restrict secret and key delegation to the roles when their ARNs are known.
+All three accounts can read every project's credentials in this single secret;
+JSON entries do not provide separate access boundaries.
+
+Cognito and the secret share one customer-managed multi-Region KMS key: a
+primary in `us-east-1` and its related replica in `us-west-2`. Each regional
+secret uses its local key ARN, also published in `/cognito/encrypt`. Key
+policies are managed separately in each Region. External accounts can decrypt
+only through Secrets Manager with the encryption context for the `credentials`
+secret; this delegation does not grant access to Cognito-encrypted data.
 
 The Domains Lambda should discover `/cognito/issuer` using the same regional
 fallback approach as the credentials: read its full shared parameter ARN in
@@ -87,18 +121,16 @@ ARNs. Use the returned value for token issuer validation; do not switch to a
 replica-specific issuer during failover. No secret read or KMS decrypt is needed
 to retrieve the issuer.
 
-This changes the existing secret's JSON shape; update any consumer to read
-`Dashboard` before deploying the change, and coordinate rollout to avoid
-breaking sign-in. There is no Dashboard authentication implementation in this
-repository. Advanced parameters and replicated secrets incur regional storage
-and API charges.
+There is no Dashboard authentication implementation in this repository.
+Advanced parameters and replicated secrets incur regional storage and API
+charges.
 
 The secret does not secure CloudFront by itself. The edge integration must
 implement authorization-code + PKCE, protect its cookies, validate tokens
 and authorization on every protected request, and prevent direct origin
 access. It needs the Cognito domain, issuer, callback URLs, and pool ID as
 non-secret configuration. Self-registration is enabled and all confirmed
-self-registrations join `DashboardUsers`; requiring that group alone does not
+self-registrations join `Dashboard` and `Agent`; requiring either group alone does not
 restrict access to a pre-approved audience. Secret replication is asynchronous;
 test regional reads and failover. Changing Cognito client credentials outside
 CDK does not automatically update this stored secret.
@@ -116,25 +148,57 @@ python3 -m venv .venv
 CDK uses `.venv` automatically; activation is not needed. To diff all stacks,
 run `cdk diff --profile cog`. CDK ignores `--all` for `diff` and prints a
 warning, but still diffs all stacks when none are specified. Bootstrap
-`us-east-1` and `us-west-2` with the `lukach` qualifier if they are not
+`us-east-1`, `us-east-2`, and `us-west-2` with the `lukach` qualifier if they are not
 already bootstrapped.
 
 ### Continuous deployment
 
-The GitHub Actions workflow runs tests and deploys on pushes to `main` and
-monthly, using the existing `cognito` CodeBuild runner in `us-east-2`.
+The GitHub Actions workflow runs tests and deploys on pushes to `main`,
+monthly, and manual workflow dispatches. `CognitoStack` provisions its
+`cognito` CodeBuild GitHub Actions runner in `us-east-2`, following the
+[Distillery runner pattern](https://github.com/johnlukach/distillery).
+It uses the `WORKFLOW_JOB_QUEUED` webhook and the workflow label
+`codebuild-cognito-${{ github.run_id }}-${{ github.run_attempt }}`.
+
+The runner uses an available GitHub CodeConnections connection.
+Its GitHub App installation must have access to `4n6ir/cognito` and permission
+to manage webhooks. Deploy the runner before relying on the workflow:
+
+```sh
+cdk deploy CognitoStack --profile cog \
+  --parameters "CognitoStack:GitHubConnectionArn=$(aws codeconnections list-connections \
+    --profile cog --region us-east-2 \
+    --query "Connections[?ConnectionName=='cognito' && ProviderType=='GitHub' && ConnectionStatus=='AVAILABLE'].ConnectionArn | [0]" \
+    --output text)"
+```
+
+Confirm that the query returns one connection ARN, not `None`, before deploying.
+CloudFormation retains the parameter for subsequent stack updates. The
+project explicitly selects this connection instead of relying on account-level
+CodeBuild source credentials. Its service role receives connection access in
+an inline role policy so permissions exist when CodeBuild creates the project.
+No GitHub token is stored in this repository.
+
 Set the repository Actions secret `ROLE` to the ARN of the GitHub OIDC role
-created by `CognitoStack`. Deploy `CognitoStack` once with an administrator
-before enabling the workflow so the role has permission to read the encrypted
-risk configuration. The role trusts all refs in this repository using GitHub's
+created by `CognitoStack`, available as the `GitHubActionsRoleArn` output.
+The CodeBuild service role only runs the build and accesses its source and logs.
+Workflow deployment permissions
+come from assuming the OIDC role, not the runner role.
+Deploy `CognitoStack` once with an administrator before enabling the workflow
+so the role has permission to read the encrypted risk configuration.
+The role trusts all refs in this repository using GitHub's
 immutable owner and repository IDs; protect `main` and restrict the role's
 trust and permissions as appropriate.
 
 The workflow deploys the primary pool and replica registration first, waits up
 to ten minutes for shared threat-protection settings to match, then deploys
 the regional configuration and clients. The runner needs access to AWS,
-GitHub, npm, and PyPI. It uses the project's Amazon Linux 2023 image and its
-bundled Python 3.13 runtime.
+GitHub, npm, and PyPI. Like Distillery, it uses the AWS-managed Ubuntu standard
+7.0 image (`aws/codebuild/standard:7.0`); the workflow selects its bundled
+Python 3.13 runtime through `PYTHON_313_VERSION`. Docker privileged mode is
+disabled. The on-demand runner has no idle compute charge; CodeBuild charges
+for build duration. Build logs are available under `/aws/codebuild/cognito`.
+GitHub Actions checks out committed code; local worktree changes are not deployed.
 Initial SES verification, DNS delegation, bootstrapping, and the checks below
 remain manual prerequisites; a successful workflow does not verify sign-in,
 email delivery, or regional failover.
@@ -211,9 +275,9 @@ aws cognito-idp describe-risk-configuration --profile cog --region us-west-2 \
 Replication is eventually consistent. Repeat the comparison before subsequent
 updates to risk actions or email templates; the replica only accepts regional
 changes to the notification source ARN and sender. The replica stack uses a
-custom resource to update the existing replicated configuration, rather than
-trying to create another risk attachment. Removing the custom resource does not
-reset the replica risk settings. Then deploy:
+custom resource to set the regional notification settings on the replicated
+risk configuration. Removing the custom resource does not reset the replica
+risk settings. Then deploy:
 
 ```sh
 cdk deploy --profile cog CognitoReplicaConfigurationStack CognitoCredentialsStack \
@@ -221,12 +285,19 @@ cdk deploy --profile cog CognitoReplicaConfigurationStack CognitoCredentialsStac
 ```
 
 The replica registration stack is in `us-east-1`; its KMS replica key and
-regional configuration are in `us-west-2`. Before deployment, confirm that
-the `/account/domains` SSM parameter exists in both Regions and contains the
-same destination account ID. The credentials stack depends on the replica's
-regional key; the replica parameter stack depends on the credentials stack
-and regional key. Managed Login depends on the credentials and replica
-configuration stacks. Ensure the named `/cognito/*` parameters do not already
+regional configuration are in `us-west-2`. The replica's
+`UserPoolTagsAtCreate` values are immutable and must remain fixed in code.
+App-wide tags must exclude `AWS::Cognito::UserPoolReplica`; current replica
+tags are managed by `CognitoReplicaConfigurationStack`. Changing creation tags
+requires resource replacement, which fails for a registered pool/Region pair.
+Do not rename or delete the replica to resolve a tag-only update failure.
+Before deployment, confirm that
+the `/account/domains`, `/account/agent`, and `/account/beta` SSM parameters
+exist in both Regions and each contains the corresponding destination account
+ID. The credentials stack depends on the primary key and replica configuration;
+the replica parameter stack depends on the credentials stack, replica
+configuration, and regional key. Managed Login depends on the credentials and
+replica configuration stacks. Ensure the named `/cognito/*` parameters do not already
 belong to another stack before deployment.
 
 ### 3. Validate before production
@@ -236,10 +307,13 @@ Synthesis is not a live deployment test. Before directing users to the pool:
 1. Confirm all stacks completed, the `us-west-2` replica is active, and the
    custom domain and certificate are ready.
 2. Test self-registration, confirmation, TOTP enrollment, password plus TOTP,
-   passkey registration and sign-in, and assignment to `DashboardUsers`. Verify
+   passkey registration and sign-in, and assignment to both `Dashboard`
+   and `Agent`, but not `Beta`. Verify
    email-OTP-only sign-in is unavailable and test recovery for an authenticator.
-   Once the dashboard exists, test both callback URLs, token validation,
-   refresh, sign-out, and authorization.
+   Once the applications exist, test every client's callback URLs, token
+   validation, refresh, sign-out, and authorization. Confirm that Beta rejects
+   users without `Beta` and that each application rejects another client's
+   tokens.
 3. Check Cognito security and notification logs in both Regions and test SES
    delivery and feedback.
 4. Test automatic failover, replica sign-in and email delivery, and failback.
@@ -271,10 +345,96 @@ reset, blocked-sign-in notifications, and SES delivery in both Regions. A
 blocked compromised password can require a password reset; password resets
 are unavailable in the replica during failover. AWS also documents that TOTP
 MFA is not supported in secondary replicas, so test and plan access accordingly.
-Threat protection is not a rate limiter. Consider AWS WAF and operational
-alarms for a public production identity provider. Managed Login automatically
+Threat protection is not a rate limiter; registration-specific AWS WAF rules
+are described below. Managed Login automatically
 includes device information in security logs; remembered devices are separate
 and can bypass MFA, so they are not enabled here.
+
+## Registration abuse protection
+
+`CognitoIdpStack` attaches one regional AWS WAF web ACL directly to the primary
+`us-east-1` pool, protecting all three app clients together. The default action
+is Allow. Only registration and registration-code resend requests enter these
+rules, in priority order:
+
+| Rule | Scope | Action |
+| --- | --- | --- |
+| `RegistrationIpReputation` | AWS Amazon IP reputation list, scoped to signup and resend requests | AWS defaults: block reputation/reconnaissance matches; count the DDoS IP list |
+| `SignupRateLimit` | Managed Login `POST /signup` or Cognito API `SignUp` | Block above approximately 10 requests per source IP per 5 minutes |
+| `ResendCodeRateLimit` | Managed Login `/signup/confirm/resend-code`, `/resendcode` (including GET, which sends a code), or Cognito API `ResendConfirmationCode` | Block above approximately 10 requests per source IP per 5 minutes |
+
+API operations are matched using Cognito's `x-amzn-cognito-operation-name`
+header, not request bodies. Browser paths are URL-decoded and normalized.
+Signup page views are not counted. Each rate limit combines its browser and API
+traffic across Dashboard, Agent, and Beta; switching app clients does not reset
+the source-IP counter. Shared NATs share the same limit. AWS rate enforcement
+is approximate, not an exact request quota, and distributed or slow bots can
+remain below the limits.
+
+The Managed Login v2 resend form posts to `/signup/confirm/resend-code`.
+The confirmation form posts to `/signup/confirm`, which is deliberately not
+rate-limited.
+
+Sign-in, confirmation-code submission, password resets, TOTP enrollment,
+passkeys, and token refresh are outside these scopes. No CAPTCHA, paid Bot
+Control, country restrictions, or blanket VPN blocking is configured. The
+read-only `us-west-2` replica has no registration WAF association; these rules
+do not provide general sign-in protection during normal operation or failover.
+
+CloudWatch metrics are enabled for the ACL and every rule. The
+`RegistrationWebAclArn` and `RegistrationWafLogGroup` stack outputs identify
+the resources. Blocked and counted matches are logged for 30 days in
+`aws-waf-logs-CognitoIdpStack-registration`; ordinary allowed traffic is dropped.
+Query strings and authorization, cookie, and referer headers are redacted,
+and sampled requests are disabled. The log group is retained on stack removal.
+
+For initial rollout or rule changes, deploy the rules in Count mode first
+(the managed group's override and both rate-rule actions), inspect matches
+from real browser and API traffic, then deploy the committed blocking actions.
+Test invalid registration requests without creating accounts, verify the
+rate-limit matches and subsequent blocks, and check that normal login pages
+still load. Test an interactive signup and TOTP enrollment before a wider launch.
+Do not add broad CAPTCHA rules: they can break Managed Login TOTP registration.
+See [Cognito WAF integration](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-waf.html)
+and [Managed Login endpoints](https://docs.aws.amazon.com/cognito/latest/developerguide/managed-login-endpoints.html).
+
+At current pay-as-you-go prices, the ACL and these three rules cost about
+$8/month, plus $0.60 per million inspected requests and CloudWatch logging.
+AWS lists a February 1, 2027 pricing change to $0.01 per protected resource-hour
+(about $7.30/month), plus requests, without separate ACL/rule charges.
+Check [AWS WAF pricing](https://aws.amazon.com/waf/pricing/) before estimating
+costs. Cleanup below does not undo signup MAUs; WAF aims to prevent unwanted
+registrations before creation, but is not a guarantee against bot costs.
+
+## Unconfirmed registration cleanup
+
+An EventBridge rule in `us-east-1` invokes the cleanup Lambda every day at
+**23:00 UTC** (`cron(0 23 * * ? *)`). It paginates `ListUsers` with the
+`UNCONFIRMED` status filter, then disables and deletes those registrations in
+the primary pool. There is no age grace period: even a registration started
+just before the run can be removed. The read replica in `us-west-2` has no
+cleanup schedule; primary deletions replicate there.
+
+The job deliberately does not call `AdminGetUser`, which counts a queried user
+toward MAUs. `ListUsers` is eventually consistent, so a recently confirmed user
+can race with cleanup and have to register again. This is the accepted tradeoff
+for this cleanup policy. Profiles returned with other statuses are skipped.
+See [AWS MAU rules](https://docs.aws.amazon.com/cognito/latest/developerguide/quotas.html#monthly-active-users).
+
+Cleanup does **not** reverse MAU charges: a successful sign-up already counts
+as monthly activity, even if the user never confirms or is later deleted.
+Deleting and re-registering can create another billable identity. Preventing
+bot sign-ups is necessary to avoid their initial sign-up and email costs.
+Lambda, EventBridge, CloudWatch Logs, and KMS usage can also incur small charges;
+this is registration hygiene, not a billing reset or bot-prevention control.
+
+The Lambda has one concurrent execution, a 15-minute timeout, SDK retries for
+transient errors, and up to two asynchronous retries within two hours. Already
+deleted users are skipped; unexpected failures fail the invocation rather than
+reporting success. Check Lambda error/throttle metrics and its 30-day log group.
+Logs contain counts, not usernames or email addresses. If a large backlog
+exceeds the execution window, completed deletions remain in effect and retries
+or the next night's scan process remaining registrations.
 
 ## Point-in-time recovery
 
