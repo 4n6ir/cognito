@@ -182,8 +182,8 @@ No GitHub token is stored in this repository.
 Set the repository Actions secret `ROLE` to the ARN of the GitHub OIDC role
 created by `CognitoStack`, available as the `GitHubActionsRoleArn` output.
 The CodeBuild service role only runs the build and accesses its source and logs.
-Workflow deployment permissions
-come from assuming the OIDC role, not the runner role.
+Workflow deployment permissions come from assuming the OIDC role, not the
+runner role.
 Deploy `CognitoStack` once with an administrator before enabling the workflow
 so the role has permission to read the encrypted risk configuration.
 The role trusts all refs in this repository using GitHub's
@@ -202,6 +202,11 @@ GitHub Actions checks out committed code; local worktree changes are not deploye
 Initial SES verification, DNS delegation, bootstrapping, and the checks below
 remain manual prerequisites; a successful workflow does not verify sign-in,
 email delivery, or regional failover.
+
+After merging to `main`, the push starts the `cognito` workflow. Monitor it
+with `gh run list --workflow cognito.yaml`. A successful run must complete the
+tests, primary deployment, replication check, and regional deployment.
+To start another run manually, use `gh workflow run cognito.yaml --ref main`.
 
 ### 1. Deploy and verify email
 
