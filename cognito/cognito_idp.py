@@ -36,7 +36,9 @@ EMAIL_IDENTITY_DOMAIN = AUTH_DOMAIN
 EMAIL_FROM_ADDRESS = "no-reply@auth.4n6ir.com"
 REPLICA_REGION = "us-west-2"
 LOG_RETENTION = _logs.RetentionDays.THIRTEEN_MONTHS
-SHARED_ACCOUNT_PARAMETERS = ("/account/domains", "/account/agent", "/account/beta")
+SHARED_ACCOUNT_PARAMETERS = (
+    "/account/domains", "/account/agent", "/account/beta", "/account/ioc"
+)
 
 
 def _credentials_accounts(scope: Stack) -> list[str]:
@@ -717,6 +719,13 @@ class CognitoIdpStack(Stack):
             group_name="Beta",
             description="Explicitly granted access to Beta",
         )
+        _cognito.CfnUserPoolGroup(
+            self,
+            "IndicatorGroup",
+            user_pool_id=user_pool.ref,
+            group_name="Indicator",
+            description="Explicitly granted access to Indicator",
+        )
 
         session_tracking = _cognito.CfnUserPoolSessionConfigurationAttachment(
             self,
@@ -960,6 +969,7 @@ class CognitoCredentialsStack(Stack):
             ),
             ("Agent", "AgentAppClient", "AgentClientSession", ("https://agent.4n6ir.com",)),
             ("Beta", "BetaAppClient", "BetaClientSession", ("https://beta.4n6ir.com",)),
+            ("Indicator", "IndicatorAppClient", "IndicatorClientSession", ("https://ioc.4n6ir.com",)),
         ):
             client = _cognito.CfnUserPoolClient(
                 self,
@@ -1009,6 +1019,7 @@ class CognitoCredentialsStack(Stack):
         self.edge_client = clients["Dashboard"]
         self.agent_client = clients["Agent"]
         self.beta_client = clients["Beta"]
+        self.indicator_client = clients["Indicator"]
         key = _kms.Key.from_key_arn(
             self, "CredentialsKey", primary_encryption_key.attr_arn
         )
@@ -1088,6 +1099,7 @@ class CognitoManagedLoginStack(Stack):
         edge_client: _cognito.CfnUserPoolClient,
         agent_client: _cognito.CfnUserPoolClient,
         beta_client: _cognito.CfnUserPoolClient,
+        indicator_client: _cognito.CfnUserPoolClient,
         replica_configuration_stack: CognitoReplicaConfigurationStack,
         **kwargs,
     ) -> None:
@@ -1236,7 +1248,11 @@ class CognitoManagedLoginStack(Stack):
         )
         branding.add_resource_dependency(primary_domain)
         health_check.node.add_dependency(branding)
-        for project, client in (("Agent", agent_client), ("Beta", beta_client)):
+        for project, client in (
+            ("Agent", agent_client),
+            ("Beta", beta_client),
+            ("Indicator", indicator_client),
+        ):
             project_branding = _cognito.CfnManagedLoginBranding(
                 self,
                 f"{project}ManagedLoginBranding",

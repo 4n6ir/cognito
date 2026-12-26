@@ -125,7 +125,7 @@ class DeploymentRoleTest(unittest.TestCase):
 
 
 class CognitoClientTest(unittest.TestCase):
-    def test_confirmation_grants_dashboard_and_agent_but_not_beta(self):
+    def test_confirmation_grants_dashboard_and_agent_but_not_beta_or_indicator(self):
         stack = CognitoIdpStack(
             App(), "Birthright",
             ses_identity_arn="arn:aws:ses:us-east-1:123456789012:identity/auth.4n6ir.com",
@@ -138,7 +138,7 @@ class CognitoClientTest(unittest.TestCase):
             for resource in resources.values()
             if resource["Type"] == "AWS::Cognito::UserPoolGroup"
         }
-        self.assertEqual(groups, {"Dashboard", "Agent", "Beta"})
+        self.assertEqual(groups, {"Dashboard", "Agent", "Beta", "Indicator"})
         function = next(
             resource for name, resource in resources.items()
             if name.startswith("AssignDashboardBirthright")
@@ -672,17 +672,23 @@ class LoggingAndIssuerTest(unittest.TestCase):
         clients = Template.from_stack(credentials).find_resources(
             "AWS::Cognito::UserPoolClient"
         )
-        self.assertEqual(set(clients), {"EdgeAppClient", "AgentAppClient", "BetaAppClient"})
+        self.assertEqual(
+            set(clients), {"EdgeAppClient", "AgentAppClient", "BetaAppClient", "IndicatorAppClient"}
+        )
         edge = credential_resources["EdgeAppClient"]["Properties"]
         self.assertEqual(edge["ClientName"], "Dashboard")
-        for project in ("Agent", "Beta"):
+        for project, origin in (
+            ("Agent", "https://agent.4n6ir.com"),
+            ("Beta", "https://beta.4n6ir.com"),
+            ("Indicator", "https://ioc.4n6ir.com"),
+        ):
             properties = clients[f"{project}AppClient"]["Properties"]
             self.assertEqual(properties["ClientName"], project)
             self.assertEqual(
-                properties["CallbackURLs"], [f"https://{project.lower()}.4n6ir.com/callback"]
+                properties["CallbackURLs"], [f"{origin}/callback"]
             )
             self.assertEqual(
-                properties["LogoutURLs"], [f"https://{project.lower()}.4n6ir.com/"]
+                properties["LogoutURLs"], [f"{origin}/"]
             )
             differences = {"ClientName", "CallbackURLs", "LogoutURLs"}
             self.assertEqual(
@@ -719,6 +725,7 @@ class LoggingAndIssuerTest(unittest.TestCase):
             "EdgeAppClient": "Dashboard",
             "AgentAppClient": "Agent",
             "BetaAppClient": "Beta",
+            "IndicatorAppClient": "Indicator",
         }
         rendered_parts = []
         for part in secret_parts:
@@ -734,7 +741,7 @@ class LoggingAndIssuerTest(unittest.TestCase):
             json.loads("".join(rendered_parts)),
             {
                 project: {"CLIENT_ID": f"{project}-id", "CLIENT_SECRET": f"{project}-secret"}
-                for project in ("Dashboard", "Agent", "Beta")
+                for project in ("Dashboard", "Agent", "Beta", "Indicator")
             },
         )
         self.assertIn({"Fn::GetAtt": ["EdgeAppClient", "ClientSecret"]}, secret_parts)
@@ -754,11 +761,11 @@ class LoggingAndIssuerTest(unittest.TestCase):
         self.assertEqual(len(policies), 1)
         self.assertIn("secretsmanager:GetSecretValue", json.dumps(policies))
         shared_accounts = [
-            "/account/domains", "/account/agent", "/account/beta"
+            "/account/domains", "/account/agent", "/account/beta", "/account/ioc"
         ]
         secret_policy = next(iter(policies.values()))["Properties"]["ResourcePolicy"]
         principals = secret_policy["Statement"][0]["Principal"]["AWS"]
-        self.assertEqual(len(principals), 3)
+        self.assertEqual(len(principals), 4)
         for account_parameter in shared_accounts:
             parameter_id = next(
                 name for name, value in credential_template["Parameters"].items()
@@ -847,7 +854,7 @@ class LoggingAndIssuerTest(unittest.TestCase):
             }
             shared_decrypt = statements["AllowSharedCredentialsDecrypt"]
             self.assertEqual(shared_decrypt["Action"], "kms:Decrypt")
-            self.assertEqual(len(shared_decrypt["Principal"]["AWS"]), 3)
+            self.assertEqual(len(shared_decrypt["Principal"]["AWS"]), 4)
             self.assertEqual(
                 shared_decrypt["Condition"]["StringEquals"]["kms:ViaService"],
                 stack.resolve(f"secretsmanager.{stack.region}.{stack.url_suffix}"),
@@ -1009,6 +1016,7 @@ class ManagedLoginFailoverTest(unittest.TestCase):
             edge_client=credentials.edge_client,
             agent_client=credentials.agent_client,
             beta_client=credentials.beta_client,
+            indicator_client=credentials.indicator_client,
             replica_configuration_stack=replica_configuration,
             env=primary_env,
             cross_region_references=True,
@@ -1070,10 +1078,14 @@ class ManagedLoginFailoverTest(unittest.TestCase):
                 for key, resource in resources.items()
                 if resource["Type"] == "AWS::Cognito::ManagedLoginBranding"
             },
-            {"EdgeManagedLoginBranding", "AgentManagedLoginBranding", "BetaManagedLoginBranding"},
+            {
+                "EdgeManagedLoginBranding", "AgentManagedLoginBranding",
+                "BetaManagedLoginBranding", "IndicatorManagedLoginBranding",
+            },
         )
         for project, client in (
-            ("Agent", credentials.agent_client), ("Beta", credentials.beta_client)
+            ("Agent", credentials.agent_client), ("Beta", credentials.beta_client),
+            ("Indicator", credentials.indicator_client),
         ):
             project_branding = resources[f"{project}ManagedLoginBranding"]
             self.assertEqual(

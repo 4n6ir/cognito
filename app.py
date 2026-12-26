@@ -146,6 +146,7 @@ CognitoManagedLoginStack(app, "CognitoManagedLoginStack",
     edge_client = credentials_stack.edge_client,
     agent_client = credentials_stack.agent_client,
     beta_client = credentials_stack.beta_client,
+    indicator_client = credentials_stack.indicator_client,
     replica_configuration_stack = replica_configuration_stack,
     env = cdk.Environment(
         account = account,

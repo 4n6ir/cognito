@@ -3,7 +3,7 @@
 This CDK app creates a Cognito Plus user pool in `us-east-1`, with a replica
 in `us-west-2` and Managed Login v2 at `auth.4n6ir.com`. It also configures
 regional SES identities, security logs, and confidential app clients for the
-Dashboard, Agent, and Beta integrations.
+Dashboard, Agent, Beta, and Indicator integrations.
 
 ## Authentication
 
@@ -26,17 +26,18 @@ Dashboard, Agent, and Beta integrations.
   Cognito supports
   [resetting a TOTP token](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminDeleteSoftwareToken.html).
 - Confirmed self-registrations are added to both `Dashboard` and
-  `Agent`: Dashboard and Agent are birthright access. `Beta` membership
-  must be explicitly granted by an administrator; sign-up never grants it.
+  `Agent`: Dashboard and Agent are birthright access. `Beta` and `Indicator`
+  membership must be explicitly granted by an administrator; sign-up never grants it.
   The post-confirmation function can use the user pool's KMS key only through
   Cognito. After a failed confirmation trigger, check whether the user was
   confirmed without group membership and repair the membership if needed.
-- The confidential `Dashboard`, `Agent`, and `Beta` clients use the OAuth
+- The confidential `Dashboard`, `Agent`, `Beta`, and `Indicator` clients use the OAuth
   authorization-code flow, refresh token rotation, and the `openid`, `email`, and `profile`
   scopes. Callbacks are `/callback` and sign-out URLs are `/` on these origins:
   - Dashboard: `https://4n6ir.com` and `https://www.4n6ir.com`.
   - Agent: `https://agent.4n6ir.com`.
   - Beta: `https://beta.4n6ir.com`.
+  - Indicator: `https://ioc.4n6ir.com`.
 
 - Access and ID tokens last 15 minutes; refresh tokens last one day. Managed
   Login SSO can be silently reused for 15 minutes after authentication. A
@@ -55,17 +56,17 @@ the OAuth token endpoint; never expose the secret in a browser. Use the token
 endpoint to refresh rotated tokens; `REFRESH_TOKEN_AUTH` is not enabled. Tokens
 from both Regions use the updated issuer for the primary Region.
 
-Dashboard is the initial landing application. Its tiles and the Agent/Beta
+Dashboard is the initial landing application. Its tiles and the Agent, Beta, and Indicator
 applications are outside this repository. Each linked application must use its
 own OAuth flow and validate its own client ID, rather than accepting Dashboard
 tokens as its own. Managed Login can reuse the browser's Cognito SSO session
 within the configured 15-minute window. Applications must enforce their
 corresponding `cognito:groups` membership on protected requests; hiding a tile
 is not authorization, and an app client alone does not restrict which pool
-users can authenticate. In particular, Beta must reject users without
-`Beta`, even if they can authenticate with Cognito.
+users can authenticate. In particular, Beta and Indicator must reject users without
+their respective groups, even if they can authenticate with Cognito.
 
-Grant or revoke Beta membership administratively in the primary Region. Users
+Grant or revoke Beta and Indicator membership administratively in the primary Region. Users
 must obtain fresh tokens to see updated group claims; issued tokens retain
 their claims until expiry.
 
@@ -76,11 +77,12 @@ credentials in this form:
 {
   "Dashboard": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
   "Agent": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
-  "Beta": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."}
+  "Beta": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
+  "Indicator": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."}
 }
 ```
 
-Each integration must select its project before reading these fields. All three
+Each integration must select its project before reading these fields. All four
 clients have matching Managed Login branding. Add future project entries to
 the CDK-managed secret; manual changes may be overwritten
 by stack updates. All projects in this secret are readable together, not
@@ -92,18 +94,18 @@ regional secret ARN, `/cognito/encrypt` contains the regional KMS key ARN, and
 the non-secret `/cognito/issuer` contains the primary pool's `UpdatedIssuer`.
 The issuer is identical in both Regions, including during failover.
 Each regional RAM share grants access to those parameters to the Domains,
-Agent, and Beta accounts identified by `/account/domains`, `/account/agent`,
-and `/account/beta` in that Region. Each parameter must contain the same
+Agent, Beta, and Indicator accounts identified by `/account/domains`, `/account/agent`,
+`/account/beta`, and `/account/ioc` in that Region. Each parameter must contain the same
 corresponding account ID in both Regions. The secret's resource policy and the
 regional KMS key policies separately delegate secret reads and decrypt to
-all three accounts. Each destination account must grant its execution role
+all four accounts. Each destination account must grant its execution role
 `ssm:GetParameter` for the shared parameter ARNs, `secretsmanager:GetSecretValue` for the
 regional secret ARNs, and `kms:Decrypt` for the regional key ARNs. Discover
 shared parameters with `aws ssm describe-parameters --shared` in each Region;
 cross-account `GetParameter` requires the full parameter ARN, not its name.
 Accept the RAM invitations if required by the organization configuration.
 Restrict secret and key delegation to the roles when their ARNs are known.
-All three accounts can read every project's credentials in this single secret;
+All four accounts can read every project's credentials in this single secret;
 JSON entries do not provide separate access boundaries.
 
 Cognito and the secret share one customer-managed multi-Region KMS key: a
@@ -297,7 +299,7 @@ tags are managed by `CognitoReplicaConfigurationStack`. Changing creation tags
 requires resource replacement, which fails for a registered pool/Region pair.
 Do not rename or delete the replica to resolve a tag-only update failure.
 Before deployment, confirm that
-the `/account/domains`, `/account/agent`, and `/account/beta` SSM parameters
+the `/account/domains`, `/account/agent`, `/account/beta`, and `/account/ioc` SSM parameters
 exist in both Regions and each contains the corresponding destination account
 ID. The credentials stack depends on the primary key and replica configuration;
 the replica parameter stack depends on the credentials stack, replica
@@ -358,7 +360,7 @@ and can bypass MFA, so they are not enabled here.
 ## Registration abuse protection
 
 `CognitoIdpStack` attaches one regional AWS WAF web ACL directly to the primary
-`us-east-1` pool, protecting all three app clients together. The default action
+`us-east-1` pool, protecting all four app clients together. The default action
 is Allow. Only registration and registration-code resend requests enter these
 rules, in priority order:
 
