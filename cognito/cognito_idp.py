@@ -415,7 +415,8 @@ class CognitoIdpStack(Stack):
         confirmation_lambda = _lambda.Function(
             self,
             "AssignDashboardBirthright",
-            runtime=_lambda.Runtime.PYTHON_3_13,
+            runtime=_lambda.Runtime.PYTHON_3_15,
+            architecture=_lambda.Architecture.ARM_64,
             handler="index.handler",
             timeout=Duration.seconds(10),
             code=_lambda.Code.from_inline(
@@ -637,7 +638,8 @@ class CognitoIdpStack(Stack):
         cleanup = _lambda.Function(
             self,
             "UnconfirmedUserCleanup",
-            runtime=_lambda.Runtime.PYTHON_3_13,
+            runtime=_lambda.Runtime.PYTHON_3_15,
+            architecture=_lambda.Architecture.ARM_64,
             handler="index.handler",
             timeout=Duration.minutes(15),
             reserved_concurrent_executions=1,

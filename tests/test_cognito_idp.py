@@ -144,6 +144,8 @@ class CognitoClientTest(unittest.TestCase):
             if name.startswith("AssignDashboardBirthright")
             and resource["Type"] == "AWS::Lambda::Function"
         )
+        self.assertEqual(function["Properties"]["Runtime"], "python3.15")
+        self.assertEqual(function["Properties"]["Architectures"], ["arm64"])
         boto3 = Mock()
         client = boto3.client.return_value
         namespace = {}
@@ -400,6 +402,10 @@ class UnconfirmedCleanupTest(unittest.TestCase):
             and resource["Type"] == "AWS::Lambda::Function"
         )
         cls.function = cls.resources[cls.function_id]
+
+    def test_uses_python_315_arm64(self):
+        self.assertEqual(self.function["Properties"]["Runtime"], "python3.15")
+        self.assertEqual(self.function["Properties"]["Architectures"], ["arm64"])
 
     def setUp(self):
         self.client = Mock()
