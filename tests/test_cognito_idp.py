@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 os.environ.setdefault(
@@ -20,6 +21,7 @@ from aws_cdk.assertions import Match, Template
 
 from cognito.cognito_domain import CognitoDomainStack, CognitoReplicaSesStack
 from cognito.cognito_stack import CognitoStack
+from cognito.cognito_dashboard import CognitoDashboardStack
 from cognito.cognito_idp import (
     CognitoCredentialsStack,
     CognitoIdpStack,
@@ -125,7 +127,7 @@ class DeploymentRoleTest(unittest.TestCase):
 
 
 class CognitoClientTest(unittest.TestCase):
-    def test_confirmation_grants_dashboard_and_agent_but_not_beta_or_indicator(self):
+    def test_confirmation_grants_only_birthright_groups(self):
         stack = CognitoIdpStack(
             App(), "Birthright",
             ses_identity_arn="arn:aws:ses:us-east-1:123456789012:identity/auth.4n6ir.com",
@@ -138,7 +140,10 @@ class CognitoClientTest(unittest.TestCase):
             for resource in resources.values()
             if resource["Type"] == "AWS::Cognito::UserPoolGroup"
         }
-        self.assertEqual(groups, {"Dashboard", "Agent", "Beta", "Indicator"})
+        self.assertEqual(groups, {
+            "Dashboard", "Agent", "Beta", "Indicator",
+            "Identity", "Notification", "Certificate",
+        })
         function = next(
             resource for name, resource in resources.items()
             if name.startswith("AssignDashboardBirthright")
@@ -414,26 +419,35 @@ class UnconfirmedCleanupTest(unittest.TestCase):
         )
         boto3 = Mock()
         boto3.client.return_value = self.client
-        environment = patch.dict(os.environ, {"USER_POOL_ID": "pool-id"})
+        self.table = boto3.resource.return_value.Table.return_value
+        self.attributes = [
+            {"Name": "sub", "Value": "account-sub"},
+            {"Name": "email", "Value": "person@example.com"},
+        ]
+        self.client.admin_list_user_auth_events.return_value = {"AuthEvents": []}
+        environment = patch.dict(os.environ, {
+            "USER_POOL_ID": "pool-id", "THREAT_TABLE": "threat-table",
+        })
         environment.start()
         self.addCleanup(environment.stop)
         namespace = {}
         with patch.dict(sys.modules, {
             "boto3": boto3, "botocore": Mock(), "botocore.config": Mock(),
         }):
-            exec(self.function["Properties"]["Code"]["ZipFile"], namespace)
+            path = Path(__file__).resolve().parent.parent / "lambda_code/unconfirmed_cleanup/index.py"
+            exec(compile(path.read_text(), str(path), "exec"), namespace)
         self.handler = namespace["handler"]
 
     def test_paginates_and_disables_before_deleting_only_unconfirmed_users(self):
         self.client.get_paginator.return_value.paginate.return_value = [
             {"Users": []},
             {"Users": [
-                {"Username": "unfinished", "UserStatus": "UNCONFIRMED"},
+                {"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes},
                 {"Username": "confirmed", "UserStatus": "CONFIRMED"},
                 {"Username": "password-reset", "UserStatus": "FORCE_CHANGE_PASSWORD"},
             ]},
             {"Users": [
-                {"Username": "disabled", "UserStatus": "UNCONFIRMED", "Enabled": False},
+                {"Username": "disabled", "UserStatus": "UNCONFIRMED", "Enabled": False, "Attributes": self.attributes},
             ]},
         ]
         self.assertEqual(self.handler({}, None), {"deleted": 2})
@@ -441,18 +455,60 @@ class UnconfirmedCleanupTest(unittest.TestCase):
         self.client.get_paginator.return_value.paginate.assert_called_once_with(
             UserPoolId="pool-id", Filter='cognito:user_status = "UNCONFIRMED"'
         )
-        self.assertEqual(self.client.mock_calls[-4:], [
+        operations = [
+            item for item in self.client.mock_calls
+            if item[0] in ("admin_disable_user", "admin_delete_user")
+        ]
+        self.assertEqual(operations, [
             call.admin_disable_user(UserPoolId="pool-id", Username="unfinished"),
             call.admin_delete_user(UserPoolId="pool-id", Username="unfinished"),
             call.admin_disable_user(UserPoolId="pool-id", Username="disabled"),
             call.admin_delete_user(UserPoolId="pool-id", Username="disabled"),
         ])
-        self.client.admin_get_user.assert_not_called()
+        self.assertEqual(self.table.put_item.call_count, 2)
+
+    def test_saves_paginated_signup_evidence_before_deletion(self):
+        self.client.get_paginator.return_value.paginate.return_value = [
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
+        ]
+        self.client.admin_list_user_auth_events.side_effect = [
+            {"AuthEvents": [
+                {"EventType": "SignUp", "EventContextData": {
+                    "IpAddress": "192.0.2.1", "DeviceName": "browser",
+                }},
+            ], "NextToken": "next"},
+            {"AuthEvents": [{"EventType": "ResendCode"}]},
+        ]
+        with patch("time.time", return_value=1000):
+            self.assertEqual(self.handler({}, None), {"deleted": 1})
+        item = self.table.put_item.call_args.kwargs["Item"]
+        self.assertEqual(item["account_id"], "account-sub")
+        self.assertEqual(item["recorded_at"], 1000)
+        self.assertEqual(item["email"], "person@example.com")
+        self.assertEqual(item["expires"], 1000 + 30 * 24 * 60 * 60)
+        self.assertEqual(json.loads(item["signup_events"]), [{
+            "EventType": "SignUp",
+            "EventContextData": {"IpAddress": "192.0.2.1", "DeviceName": "browser"},
+        }])
+        self.assertEqual(self.client.admin_list_user_auth_events.call_args_list, [
+            call(UserPoolId="pool-id", Username="unfinished"),
+            call(UserPoolId="pool-id", Username="unfinished", NextToken="next"),
+        ])
+
+    def test_evidence_failure_does_not_delete(self):
+        self.client.get_paginator.return_value.paginate.return_value = [
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
+        ]
+        self.table.put_item.side_effect = RuntimeError("storage unavailable")
+        with self.assertRaisesRegex(RuntimeError, "storage unavailable"):
+            self.handler({}, None)
+        self.client.admin_disable_user.assert_called_once()
+        self.client.admin_delete_user.assert_not_called()
 
     def test_already_removed_users_do_not_stop_cleanup(self):
         self.client.get_paginator.return_value.paginate.return_value = [
             {"Users": [
-                {"Username": username, "UserStatus": "UNCONFIRMED"}
+                {"Username": username, "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}
                 for username in ("gone-before-disable", "gone-before-delete", "unfinished")
             ]},
         ]
@@ -467,7 +523,7 @@ class UnconfirmedCleanupTest(unittest.TestCase):
 
     def test_unexpected_disable_errors_fail_without_deleting(self):
         self.client.get_paginator.return_value.paginate.return_value = [
-            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED"}]},
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
         ]
         self.client.admin_disable_user.side_effect = RuntimeError("access denied")
         with self.assertRaisesRegex(RuntimeError, "access denied"):
@@ -476,7 +532,7 @@ class UnconfirmedCleanupTest(unittest.TestCase):
 
     def test_unexpected_delete_errors_fail_the_invocation(self):
         self.client.get_paginator.return_value.paginate.return_value = [
-            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED"}]},
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
         ]
         self.client.admin_delete_user.side_effect = RuntimeError("service unavailable")
         with self.assertRaisesRegex(RuntimeError, "service unavailable"):
@@ -485,6 +541,15 @@ class UnconfirmedCleanupTest(unittest.TestCase):
     def test_primary_schedule_and_permissions_are_scoped_to_the_pool(self):
         properties = self.function["Properties"]
         self.assertEqual(properties["Environment"]["Variables"]["USER_POOL_ID"], {"Ref": "UserPool"})
+        table = next(
+            resource for resource in self.resources.values()
+            if resource["Type"] == "AWS::DynamoDB::Table"
+        )
+        self.assertEqual(
+            table["Properties"]["TimeToLiveSpecification"],
+            {"AttributeName": "expires", "Enabled": True},
+        )
+        self.assertEqual(table["DeletionPolicy"], "Retain")
         self.assertEqual(properties["Timeout"], 900)
         self.assertEqual(properties["ReservedConcurrentExecutions"], 1)
         rules = [
@@ -506,10 +571,13 @@ class UnconfirmedCleanupTest(unittest.TestCase):
         cognito = next(statement for statement in statements if "cognito-idp:ListUsers" in statement["Action"])
         self.assertEqual(
             set(cognito["Action"]),
-            {"cognito-idp:ListUsers", "cognito-idp:AdminDisableUser", "cognito-idp:AdminDeleteUser"},
+            {
+                "cognito-idp:ListUsers",
+                "cognito-idp:AdminListUserAuthEvents", "cognito-idp:AdminDisableUser",
+                "cognito-idp:AdminDeleteUser",
+            },
         )
         self.assertEqual(cognito["Resource"], {"Fn::GetAtt": ["UserPool", "Arn"]})
-        self.assertNotIn("cognito-idp:AdminGetUser", json.dumps(statements))
         key_use = next(statement for statement in statements if "kms:Decrypt" in statement["Action"])
         self.assertEqual(key_use["Resource"], {"Fn::GetAtt": ["UserPoolEncryptionKey", "Arn"]})
         self.assertEqual(
@@ -571,6 +639,35 @@ class LoggingAndIssuerTest(unittest.TestCase):
             replica_credentials_key=replica_configuration.credentials_key,
             env=replica_env, cross_region_references=True,
         )
+        dashboard = CognitoDashboardStack(
+            app, "Dashboard",
+            user_pool=primary.user_pool,
+            credentials=credentials.credentials,
+            primary_key=primary.encryption_key,
+            replica_key=replica_key.replica_key,
+            env=Environment(account="123456789012", region="us-east-2"),
+            cross_region_references=True,
+        )
+        dashboard_resources = Template.from_stack(dashboard).to_json()["Resources"]
+        self.assertFalse(any(
+            resource["Type"] == "AWS::CloudWatch::Alarm"
+            for resource in dashboard_resources.values()
+        ))
+        url = next(resource for resource in dashboard_resources.values()
+                   if resource["Type"] == "AWS::Lambda::Url")
+        self.assertEqual(url["Properties"]["AuthType"], "AWS_IAM")
+        function = next(resource for resource in dashboard_resources.values()
+                        if resource["Type"] == "AWS::Lambda::Function"
+                        and resource["Properties"].get("Handler") == "index.handler")
+        self.assertEqual(function["Properties"]["MemorySize"], 256)
+        self.assertEqual(function["Properties"]["Timeout"], 29)
+        self.assertNotIn("EphemeralStorage", function["Properties"])
+        self.assertEqual(function["Properties"]["ReservedConcurrentExecutions"], 1)
+        self.assertFalse(any(
+            resource["Type"] == "AWS::Lambda::Permission"
+            and resource["Properties"].get("Principal") == "cloudfront.amazonaws.com"
+            for resource in dashboard_resources.values()
+        ))
         primary_resources = Template.from_stack(primary).to_json()["Resources"]
         primary_risk = primary_resources["UserPoolRiskConfiguration"]["Properties"]
         self.assertEqual(primary_risk["ClientId"], "ALL")
@@ -679,7 +776,10 @@ class LoggingAndIssuerTest(unittest.TestCase):
             "AWS::Cognito::UserPoolClient"
         )
         self.assertEqual(
-            set(clients), {"EdgeAppClient", "AgentAppClient", "BetaAppClient", "IndicatorAppClient"}
+            set(clients), {
+                "EdgeAppClient", "AgentAppClient", "BetaAppClient", "IndicatorAppClient",
+                "IdentityAppClient", "NotificationAppClient", "CertificateAppClient",
+            }
         )
         edge = credential_resources["EdgeAppClient"]["Properties"]
         self.assertEqual(edge["ClientName"], "Dashboard")
@@ -687,6 +787,9 @@ class LoggingAndIssuerTest(unittest.TestCase):
             ("Agent", "https://agent.4n6ir.com"),
             ("Beta", "https://beta.4n6ir.com"),
             ("Indicator", "https://ioc.4n6ir.com"),
+            ("Identity", "https://iam.4n6ir.com"),
+            ("Notification", "https://alert.4n6ir.com"),
+            ("Certificate", "https://cert.4n6ir.com"),
         ):
             properties = clients[f"{project}AppClient"]["Properties"]
             self.assertEqual(properties["ClientName"], project)
@@ -732,6 +835,9 @@ class LoggingAndIssuerTest(unittest.TestCase):
             "AgentAppClient": "Agent",
             "BetaAppClient": "Beta",
             "IndicatorAppClient": "Indicator",
+            "IdentityAppClient": "Identity",
+            "NotificationAppClient": "Notification",
+            "CertificateAppClient": "Certificate",
         }
         rendered_parts = []
         for part in secret_parts:
@@ -747,7 +853,10 @@ class LoggingAndIssuerTest(unittest.TestCase):
             json.loads("".join(rendered_parts)),
             {
                 project: {"CLIENT_ID": f"{project}-id", "CLIENT_SECRET": f"{project}-secret"}
-                for project in ("Dashboard", "Agent", "Beta", "Indicator")
+                for project in (
+                    "Dashboard", "Agent", "Beta", "Indicator",
+                    "Identity", "Notification", "Certificate",
+                )
             },
         )
         self.assertIn({"Fn::GetAtt": ["EdgeAppClient", "ClientSecret"]}, secret_parts)
@@ -767,11 +876,12 @@ class LoggingAndIssuerTest(unittest.TestCase):
         self.assertEqual(len(policies), 1)
         self.assertIn("secretsmanager:GetSecretValue", json.dumps(policies))
         shared_accounts = [
-            "/account/domains", "/account/agent", "/account/beta", "/account/ioc"
+            "/account/domains", "/account/agent", "/account/beta", "/account/ioc",
+            "/account/notify", "/account/ctlogs",
         ]
         secret_policy = next(iter(policies.values()))["Properties"]["ResourcePolicy"]
         principals = secret_policy["Statement"][0]["Principal"]["AWS"]
-        self.assertEqual(len(principals), 4)
+        self.assertEqual(len(principals), 6)
         for account_parameter in shared_accounts:
             parameter_id = next(
                 name for name, value in credential_template["Parameters"].items()
@@ -860,7 +970,7 @@ class LoggingAndIssuerTest(unittest.TestCase):
             }
             shared_decrypt = statements["AllowSharedCredentialsDecrypt"]
             self.assertEqual(shared_decrypt["Action"], "kms:Decrypt")
-            self.assertEqual(len(shared_decrypt["Principal"]["AWS"]), 4)
+            self.assertEqual(len(shared_decrypt["Principal"]["AWS"]), 6)
             self.assertEqual(
                 shared_decrypt["Condition"]["StringEquals"]["kms:ViaService"],
                 stack.resolve(f"secretsmanager.{stack.region}.{stack.url_suffix}"),
@@ -1023,6 +1133,9 @@ class ManagedLoginFailoverTest(unittest.TestCase):
             agent_client=credentials.agent_client,
             beta_client=credentials.beta_client,
             indicator_client=credentials.indicator_client,
+            identity_client=credentials.identity_client,
+            notification_client=credentials.notification_client,
+            certificate_client=credentials.certificate_client,
             replica_configuration_stack=replica_configuration,
             env=primary_env,
             cross_region_references=True,
@@ -1087,11 +1200,16 @@ class ManagedLoginFailoverTest(unittest.TestCase):
             {
                 "EdgeManagedLoginBranding", "AgentManagedLoginBranding",
                 "BetaManagedLoginBranding", "IndicatorManagedLoginBranding",
+                "IdentityManagedLoginBranding", "NotificationManagedLoginBranding",
+                "CertificateManagedLoginBranding",
             },
         )
         for project, client in (
             ("Agent", credentials.agent_client), ("Beta", credentials.beta_client),
             ("Indicator", credentials.indicator_client),
+            ("Identity", credentials.identity_client),
+            ("Notification", credentials.notification_client),
+            ("Certificate", credentials.certificate_client),
         ):
             project_branding = resources[f"{project}ManagedLoginBranding"]
             self.assertEqual(
@@ -1190,7 +1308,7 @@ class SesDomainTest(unittest.TestCase):
             json.dumps(idp_resources["UserPool"]["Properties"]["EmailConfiguration"]),
         )
 
-    def test_ses_feedback_is_published_to_reply_address_in_both_regions(self):
+    def test_ses_feedback_is_queued_and_stored_in_both_regions(self):
         app = App()
         replica = CognitoReplicaSesStack(
             app, "ReplicaSes",
@@ -1204,6 +1322,10 @@ class SesDomainTest(unittest.TestCase):
         )
         for stack in (domain, replica):
             resources = Template.from_stack(stack).to_json()["Resources"]
+            self.assertFalse(any(
+                resource["Type"] == "AWS::CloudWatch::Alarm"
+                for resource in resources.values()
+            ))
             self.assertEqual(
                 resources["SesConfigurationSet"]["Properties"]["SuppressionOptions"],
                 {
@@ -1225,62 +1347,86 @@ class SesDomainTest(unittest.TestCase):
             self.assertFalse(
                 identity["Properties"]["FeedbackAttributes"]["EmailForwardingEnabled"]
             )
-            self.assertIn("SesFeedbackDestination", identity["DependsOn"])
-            destination = resources["SesFeedbackDestination"]
+            self.assertIn("SesFeedbackEventBridgeDestination", identity["DependsOn"])
+            destination = resources["SesFeedbackEventBridgeDestination"]
             self.assertEqual(
                 destination["Properties"]["ConfigurationSetName"],
                 {"Ref": "SesConfigurationSet"},
             )
             event = destination["Properties"]["EventDestination"]
             self.assertTrue(event["Enabled"])
-            self.assertEqual(event["MatchingEventTypes"], ["BOUNCE", "COMPLAINT"])
-            subscriptions = [
-                resource["Properties"] for resource in resources.values()
-                if resource["Type"] == "AWS::SNS::Subscription"
-            ]
-            self.assertEqual(len(subscriptions), 1)
-            self.assertEqual(subscriptions[0]["Protocol"], "email")
-            self.assertEqual(subscriptions[0]["Endpoint"], "hello@4n6ir.com")
-            self.assertEqual(subscriptions[0]["TopicArn"], event["SnsDestination"]["TopicARN"])
-            topic_policies = [
-                resource["Properties"]
+            self.assertEqual(event["MatchingEventTypes"], [
+                "BOUNCE", "COMPLAINT", "REJECT", "DELIVERY_DELAY",
+            ])
+            self.assertIn("EventBridgeDestination", event)
+            self.assertNotIn("SnsDestination", event)
+            self.assertFalse(any(
+                resource["Type"] in ("AWS::SNS::Topic", "AWS::SNS::Subscription")
                 for resource in resources.values()
-                if resource["Type"] == "AWS::SNS::TopicPolicy"
-            ]
-            self.assertTrue(topic_policies)
-
-            def _contains_configuration_set(value):
-                if isinstance(value, str):
-                    return "configuration-set/" in value
-                if isinstance(value, list):
-                    return any(_contains_configuration_set(item) for item in value)
-                if isinstance(value, dict):
-                    return any(_contains_configuration_set(item) for item in value.values())
-                return False
-
-            def _statement_matches(statement):
-                principal = statement.get("Principal", {})
-                service = principal.get("Service")
-                if isinstance(service, list):
-                    has_ses_principal = any(
-                        isinstance(item, str) and item == "ses.amazonaws.com"
-                        for item in service
-                    )
-                else:
-                    has_ses_principal = service == "ses.amazonaws.com"
-
-                condition = statement.get("Condition", {})
-                has_configuration_set = _contains_configuration_set(condition)
-
-                return has_ses_principal and has_configuration_set
-
-            self.assertTrue(
-                any(
-                    _statement_matches(statement)
-                    for policy in topic_policies
-                    for statement in policy.get("PolicyDocument", {}).get("Statement", [])
-                )
+            ))
+            rule = next(
+                resource["Properties"] for resource in resources.values()
+                if resource["Type"] == "AWS::Events::Rule"
             )
+            self.assertEqual(rule["EventPattern"]["source"], ["aws.ses"])
+            self.assertEqual(
+                rule["EventPattern"]["detail"]["mail"]["tags"]["ses:configuration-set"],
+                [{"Ref": "SesConfigurationSet"}],
+            )
+            self.assertIn("DeadLetterConfig", rule["Targets"][0])
+            table = next(
+                resource for resource in resources.values()
+                if resource["Type"] == "AWS::DynamoDB::Table"
+            )
+            self.assertEqual(table["Properties"]["TimeToLiveSpecification"], {
+                "AttributeName": "expires", "Enabled": True,
+            })
+            self.assertEqual(table["DeletionPolicy"], "Retain")
+
+
+class SesFeedbackWorkerTest(unittest.TestCase):
+    def setUp(self):
+        boto3 = Mock()
+        self.table = boto3.resource.return_value.Table.return_value
+        environment = patch.dict(os.environ, {"FEEDBACK_TABLE": "feedback"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        path = Path(__file__).resolve().parent.parent / "lambda_code/ses_feedback/index.py"
+        namespace = {}
+        with patch.dict(sys.modules, {"boto3": boto3}):
+            exec(compile(path.read_text(), str(path), "exec"), namespace)
+        self.handler = namespace["handler"]
+
+    def test_records_bounce_with_bounded_retention(self):
+        message = {
+            "id": "event-id", "time": "2026-01-01T00:00:00Z", "region": "us-east-1",
+            "detail": {
+                "eventType": "Bounce",
+                "mail": {"messageId": "message-id"},
+                "bounce": {
+                    "bounceType": "Permanent", "bounceSubType": "General",
+                    "bouncedRecipients": [{"emailAddress": "person@example.com"}],
+                },
+            },
+        }
+        self.handler({"Records": [{"body": json.dumps(message)}]}, None)
+        item = self.table.put_item.call_args.kwargs["Item"]
+        self.assertEqual(item["event_id"], "event-id")
+        self.assertEqual(item["recipients"], ["person@example.com"])
+        self.assertEqual(item["subtype"], "Permanent/General")
+        self.assertEqual(item["expires"], 1767225600 + 90 * 24 * 60 * 60)
+
+    def test_failed_write_fails_batch(self):
+        self.table.put_item.side_effect = RuntimeError("unavailable")
+        message = {
+            "id": "id", "time": "2026-01-01T00:00:00Z", "region": "us-west-2",
+            "detail": {
+                "eventType": "Complaint", "mail": {"messageId": "id"},
+                "complaint": {"complainedRecipients": [{"emailAddress": "a@example.com"}]},
+            },
+        }
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.handler({"Records": [{"body": json.dumps(message)}]}, None)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ os.environ.setdefault('JSII_RUNTIME_PACKAGE_CACHE_ROOT', os.path.expanduser('~/.
 import aws_cdk as cdk
 
 from cognito.cognito_stack import CognitoStack
+from cognito.cognito_dashboard import CognitoDashboardStack
 from cognito.cognito_domain import CognitoDomainStack, CognitoReplicaSesStack
 from cognito.cognito_idp import (
     CognitoCredentialsStack,
@@ -147,6 +148,9 @@ CognitoManagedLoginStack(app, "CognitoManagedLoginStack",
     agent_client = credentials_stack.agent_client,
     beta_client = credentials_stack.beta_client,
     indicator_client = credentials_stack.indicator_client,
+    identity_client = credentials_stack.identity_client,
+    notification_client = credentials_stack.notification_client,
+    certificate_client = credentials_stack.certificate_client,
     replica_configuration_stack = replica_configuration_stack,
     env = cdk.Environment(
         account = account,
@@ -155,6 +159,16 @@ CognitoManagedLoginStack(app, "CognitoManagedLoginStack",
     synthesizer = cdk.DefaultStackSynthesizer(
         qualifier = 'lukach'
     ),
+    cross_region_references = True
+)
+
+CognitoDashboardStack(app, "CognitoDashboardStack",
+    user_pool = idp_stack.user_pool,
+    credentials = credentials_stack.credentials,
+    primary_key = idp_stack.encryption_key,
+    replica_key = replica_key_stack.replica_key,
+    env = cdk.Environment(account = account, region = 'us-east-2'),
+    synthesizer = cdk.DefaultStackSynthesizer(qualifier = 'lukach'),
     cross_region_references = True
 )
 

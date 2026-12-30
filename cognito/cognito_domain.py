@@ -1,12 +1,20 @@
+from pathlib import Path
+
 from aws_cdk import (
+    CfnOutput,
+    Duration,
     RemovalPolicy,
     Stack,
+    aws_dynamodb as _dynamodb,
+    aws_events as _events,
+    aws_events_targets as _event_targets,
     aws_iam as _iam,
+    aws_lambda as _lambda,
+    aws_lambda_event_sources as _event_sources,
     aws_logs as _logs,
     aws_route53 as _route53,
     aws_ses as _ses,
-    aws_sns as _sns,
-    aws_sns_subscriptions as _sns_subscriptions,
+    aws_sqs as _sqs,
 )
 
 from constructs import Construct
@@ -30,38 +38,71 @@ def _create_ses_identity(scope: Stack) -> tuple[_ses.CfnEmailIdentity, str]:
             ),
         ),
     )
-    topic = _sns.Topic(scope, "SesFeedbackTopic")
-    topic.add_subscription(_sns_subscriptions.EmailSubscription(EMAIL_REPLY_TO_ADDRESS))
-    topic.add_to_resource_policy(
-        _iam.PolicyStatement(
-            principals=[_iam.ServicePrincipal("ses.amazonaws.com")],
-            actions=["sns:Publish"],
-            resources=[topic.topic_arn],
-            conditions={
-                "StringEquals": {
-                    "aws:SourceAccount": scope.account,
-                    "aws:SourceArn": scope.format_arn(
-                        service="ses",
-                        resource=f"configuration-set/{configuration_set.ref}",
-                    ),
-                }
-            },
-        )
+    table = _dynamodb.Table(
+        scope, "SesFeedback",
+        table_name="cognito-ses-feedback",
+        partition_key=_dynamodb.Attribute(name="event_id", type=_dynamodb.AttributeType.STRING),
+        billing_mode=_dynamodb.BillingMode.PAY_PER_REQUEST,
+        time_to_live_attribute="expires",
+        removal_policy=RemovalPolicy.RETAIN,
+    )
+    CfnOutput(scope, "SesFeedbackTable", value=table.table_name)
+    dead_letter_queue = _sqs.Queue(
+        scope, "SesFeedbackDeadLetterQueue",
+        retention_period=Duration.days(14),
+        encryption=_sqs.QueueEncryption.SQS_MANAGED,
+    )
+    CfnOutput(scope, "SesFeedbackDeadLetterQueueUrl", value=dead_letter_queue.queue_url)
+    queue = _sqs.Queue(
+        scope, "SesFeedbackQueue",
+        retention_period=Duration.days(14),
+        visibility_timeout=Duration.minutes(3),
+        encryption=_sqs.QueueEncryption.SQS_MANAGED,
+        dead_letter_queue=_sqs.DeadLetterQueue(queue=dead_letter_queue, max_receive_count=5),
+    )
+    worker = _lambda.Function(
+        scope, "SesFeedbackWorker",
+        runtime=_lambda.Runtime.PYTHON_3_15,
+        architecture=_lambda.Architecture.ARM_64,
+        handler="index.handler",
+        timeout=Duration.seconds(30),
+        code=_lambda.Code.from_asset(
+            str(Path(__file__).resolve().parent.parent / "lambda_code" / "ses_feedback")
+        ),
+        environment={"FEEDBACK_TABLE": table.table_name},
+        log_group=_logs.LogGroup(
+            scope, "SesFeedbackLogs",
+            retention=_logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.RETAIN,
+        ),
+    )
+    table.grant_write_data(worker)
+    worker.add_event_source(_event_sources.SqsEventSource(queue, batch_size=1))
+    rule = _events.Rule(
+        scope, "SesFeedbackRule",
+        event_pattern=_events.EventPattern(
+            source=["aws.ses"],
+            detail_type=["Email Bounced", "Email Complaint Received", "Email Rejected", "Email Delivery Delayed"],
+            detail={"mail": {"tags": {"ses:configuration-set": [configuration_set.ref]}}},
+        ),
+        targets=[_event_targets.SqsQueue(queue, dead_letter_queue=dead_letter_queue)],
     )
     destination = _ses.CfnConfigurationSetEventDestination(
         scope,
-        "SesFeedbackDestination",
+        "SesFeedbackEventBridgeDestination",
         configuration_set_name=configuration_set.ref,
         event_destination=_ses.CfnConfigurationSetEventDestination.EventDestinationProperty(
-            name="Feedback",
+            name="FeedbackEvents",
             enabled=True,
-            matching_event_types=["BOUNCE", "COMPLAINT"],
-            sns_destination=_ses.CfnConfigurationSetEventDestination.SnsDestinationProperty(
-                topic_arn=topic.topic_arn,
+            matching_event_types=["BOUNCE", "COMPLAINT", "REJECT", "DELIVERY_DELAY"],
+            event_bridge_destination=_ses.CfnConfigurationSetEventDestination.EventBridgeDestinationProperty(
+                event_bus_arn=scope.format_arn(service="events", resource="event-bus", resource_name="default"),
             ),
         ),
     )
-    destination.node.add_dependency(topic.node.find_child("Policy"))
+    destination.node.add_dependency(rule)
+    destination.node.add_dependency(worker)
+    destination.node.add_dependency(queue.node.find_child("Policy"))
     identity = _ses.CfnEmailIdentity(
         scope,
         "UserPoolSesIdentity",

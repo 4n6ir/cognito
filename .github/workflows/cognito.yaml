@@ -78,3 +78,4 @@ jobs:
           cdk deploy --require-approval never
           CognitoReplicaConfigurationStack CognitoCredentialsStack
           CognitoReplicaCredentialsParametersStack CognitoManagedLoginStack
+          CognitoDashboardStack

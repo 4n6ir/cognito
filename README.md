@@ -3,7 +3,7 @@
 This CDK app creates a Cognito Plus user pool in `us-east-1`, with a replica
 in `us-west-2` and Managed Login v2 at `auth.4n6ir.com`. It also configures
 regional SES identities, security logs, and confidential app clients for the
-Dashboard, Agent, Beta, and Indicator integrations.
+Dashboard, Agent, Beta, Indicator, Identity, Notification, and Certificate integrations.
 
 ## Authentication
 
@@ -26,18 +26,22 @@ Dashboard, Agent, Beta, and Indicator integrations.
   Cognito supports
   [resetting a TOTP token](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_AdminDeleteSoftwareToken.html).
 - Confirmed self-registrations are added to both `Dashboard` and
-  `Agent`: Dashboard and Agent are birthright access. `Beta` and `Indicator`
+  `Agent`: Dashboard and Agent are birthright access. `Beta`, `Indicator`,
+  `Identity`, `Notification`, and `Certificate`
   membership must be explicitly granted by an administrator; sign-up never grants it.
   The post-confirmation function can use the user pool's KMS key only through
   Cognito. After a failed confirmation trigger, check whether the user was
   confirmed without group membership and repair the membership if needed.
-- The confidential `Dashboard`, `Agent`, `Beta`, and `Indicator` clients use the OAuth
+- The confidential clients use the OAuth
   authorization-code flow, refresh token rotation, and the `openid`, `email`, and `profile`
   scopes. Callbacks are `/callback` and sign-out URLs are `/` on these origins:
   - Dashboard: `https://4n6ir.com` and `https://www.4n6ir.com`.
   - Agent: `https://agent.4n6ir.com`.
   - Beta: `https://beta.4n6ir.com`.
   - Indicator: `https://ioc.4n6ir.com`.
+  - Identity: `https://iam.4n6ir.com`.
+  - Notification: `https://alert.4n6ir.com`.
+  - Certificate: `https://cert.4n6ir.com`.
 
 - Access and ID tokens last 15 minutes; refresh tokens last one day. Managed
   Login SSO can be silently reused for 15 minutes after authentication. A
@@ -63,12 +67,13 @@ tokens as its own. Managed Login can reuse the browser's Cognito SSO session
 within the configured 15-minute window. Applications must enforce their
 corresponding `cognito:groups` membership on protected requests; hiding a tile
 is not authorization, and an app client alone does not restrict which pool
-users can authenticate. In particular, Beta and Indicator must reject users without
-their respective groups, even if they can authenticate with Cognito.
+users can authenticate. Beta, Indicator, Identity, Notification, and Certificate
+must reject users without their respective groups, even if they can authenticate
+with Cognito.
 
-Grant or revoke Beta and Indicator membership administratively in the primary Region. Users
-must obtain fresh tokens to see updated group claims; issued tokens retain
-their claims until expiry.
+Grant or revoke these memberships administratively in the primary Region. Users
+must obtain fresh tokens to see updated group claims; issued tokens retain their
+claims until expiry.
 
 The replicated `credentials` Secrets Manager secret contains project-labeled
 credentials in this form:
@@ -78,11 +83,14 @@ credentials in this form:
   "Dashboard": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
   "Agent": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
   "Beta": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
-  "Indicator": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."}
+  "Indicator": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
+  "Identity": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
+  "Notification": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."},
+  "Certificate": {"CLIENT_ID": "...", "CLIENT_SECRET": "..."}
 }
 ```
 
-Each integration must select its project before reading these fields. All four
+Each integration must select its project before reading these fields. All seven
 clients have matching Managed Login branding. Add future project entries to
 the CDK-managed secret; manual changes may be overwritten
 by stack updates. All projects in this secret are readable together, not
@@ -94,18 +102,18 @@ regional secret ARN, `/cognito/encrypt` contains the regional KMS key ARN, and
 the non-secret `/cognito/issuer` contains the primary pool's `UpdatedIssuer`.
 The issuer is identical in both Regions, including during failover.
 Each regional RAM share grants access to those parameters to the Domains,
-Agent, Beta, and Indicator accounts identified by `/account/domains`, `/account/agent`,
-`/account/beta`, and `/account/ioc` in that Region. Each parameter must contain the same
+Agent, Beta, Indicator, Notify, and Ctlogs accounts identified by `/account/domains`, `/account/agent`,
+`/account/beta`, `/account/ioc`, `/account/notify`, and `/account/ctlogs` in that Region. Each parameter must contain the same
 corresponding account ID in both Regions. The secret's resource policy and the
 regional KMS key policies separately delegate secret reads and decrypt to
-all four accounts. Each destination account must grant its execution role
+all six accounts. Each destination account must grant its execution role
 `ssm:GetParameter` for the shared parameter ARNs, `secretsmanager:GetSecretValue` for the
 regional secret ARNs, and `kms:Decrypt` for the regional key ARNs. Discover
 shared parameters with `aws ssm describe-parameters --shared` in each Region;
 cross-account `GetParameter` requires the full parameter ARN, not its name.
 Accept the RAM invitations if required by the organization configuration.
 Restrict secret and key delegation to the roles when their ARNs are known.
-All four accounts can read every project's credentials in this single secret;
+All six accounts can read every project's credentials in this single secret;
 JSON entries do not provide separate access boundaries.
 
 Cognito and the secret share one customer-managed multi-Region KMS key: a
@@ -123,9 +131,9 @@ ARNs. Use the returned value for token issuer validation; do not switch to a
 replica-specific issuer during failover. No secret read or KMS decrypt is needed
 to retrieve the issuer.
 
-There is no Dashboard authentication implementation in this repository.
-Advanced parameters and replicated secrets incur regional storage and API
-charges.
+The separate `4n6ir.com` landing dashboard's authentication is not implemented
+in this repository. Advanced parameters and replicated secrets incur regional
+storage and API charges.
 
 The secret does not secure CloudFront by itself. The edge integration must
 implement authorization-code + PKCE, protect its cookies, validate tokens
@@ -137,9 +145,87 @@ restrict access to a pre-approved audience. Secret replication is asynchronous;
 test regional reads and failover. Changing Cognito client credentials outside
 CDK does not automatically update this stored secret.
 
+## Identity administration
+
+`CognitoDashboardStack` runs a single 256 MB Python Lambda in `us-east-2`
+with the default 512 MB `/tmp` and a 29-second timeout. Its function URL
+uses `AWS_IAM`; it initially grants no CloudFront distribution access. The
+stack outputs `FunctionUrl` and `FunctionArn`. The URL is not publicly
+invokable without an authorized IAM signature.
+
+The dashboard uses the Identity confidential client and requires current
+`Identity` group membership. Assign the first administrator in the primary
+pool using Cognito before connecting CloudFront. Sign-in uses authorization
+code + PKCE, a single-use state value, and server-side session records with
+secure, HTTP-only cookies. Cognito's `userInfo` endpoint validates the access
+token and supplies the user identity; the dashboard checks live group
+membership on every request. Sessions expire after at most 15 minutes. Group
+reads fall back to `us-west-2` if the primary is unavailable; replication is
+eventually consistent, so recent membership changes might not immediately
+appear there. All changes to group membership and IP blocks require the
+primary Region. Sign-out clears this application session and Cognito's
+browser login, but does not revoke sessions in other applications.
+
+For example, to grant the first administrator access:
+
+```sh
+aws cognito-idp admin-add-user-to-group --profile cognito --region us-east-1 \
+  --user-pool-id "$USER_POOL_ID" --username "$USERNAME" --group-name Identity
+```
+
+The dashboard lists confirmed users with verified email and can add or remove
+them from CDK-defined groups. It shows recent successful sign-ins from the
+first 60 events returned per Region, including available IP and device
+information. SES views show account health, the latest available hourly
+reputation samples and a sample of at most
+1,000 feedback records per Region; a `partial` flag indicates more records.
+Missing information is not equivalent to healthy status.
+
+Signup IPs are ranked by the number of distinct unconfirmed accounts in the
+30-day evidence table. Three or more accounts is a review recommendation,
+not proof of malicious activity. Administrators may block an observed public IP
+or unblock a dashboard-managed block. Existing external blocks count toward
+the 200-range limit and are preserved; allow exceptions and other threat
+protection settings are also preserved. An hourly reconciliation removes
+dashboard-managed blocks after their last supporting evidence expires, and
+restores managed blocks unexpectedly removed while evidence remains. Manage
+these blocks through the dashboard rather than changing them concurrently
+with the console, CLI, or CDK: Cognito has no conditional update for its risk
+configuration, and concurrent updates can overwrite one another. The
+reconciliation requires `us-east-2` and the primary pool to be available.
+The dashboard state table is retained on stack deletion; remove managed
+blocks before deleting the stack or its reconciliation schedule.
+
+After manually creating the CloudFront distribution in the Domains account,
+configure its Lambda URL origin with OAC **always sign**, disable caching
+including errors, forward cookies, query strings, `Origin`, and
+`x-amz-content-sha256`, and allow POST. The dashboard computes the required
+SHA-256 payload hash in the browser. Restrict both Lambda permissions to the
+exact distribution ARN; OAC authenticates CloudFront to Lambda, not the
+viewer. For example, using the stack's `FunctionArn` output and the
+distribution ARN:
+
+```sh
+aws lambda add-permission --profile cognito --region us-east-2 \
+  --function-name "$FUNCTION_ARN" --statement-id CloudFrontUrl \
+  --action lambda:InvokeFunctionUrl --principal cloudfront.amazonaws.com \
+  --function-url-auth-type AWS_IAM --source-arn "$DISTRIBUTION_ARN"
+aws lambda add-permission --profile cognito --region us-east-2 \
+  --function-name "$FUNCTION_ARN" --statement-id CloudFrontInvoke \
+  --action lambda:InvokeFunction --principal cloudfront.amazonaws.com \
+  --invoked-via-function-url --source-arn "$DISTRIBUTION_ARN"
+```
+
+Create `iam.4n6ir.com` and the distribution certificate in the Domains
+account. Test unauthorized direct URL access, non-Identity users, session
+expiry, origin checks, group changes, block/unblock and automatic expiry,
+both regional SES paths, and primary outage behavior before use. CloudFront
+can host a WAF, but this stack does not create one. Review CloudWatch errors
+and SES dead-letter queue depth; no alarms are configured for them.
+
 ## Deployment
 
-Commands use the `cog` AWS profile. Install the CDK CLI and set up the local
+Commands use the `cognito` AWS profile. Install the CDK CLI and set up the local
 Python environment once:
 
 ```sh
@@ -148,7 +234,7 @@ python3 -m venv .venv
 ```
 
 CDK uses `.venv` automatically; activation is not needed. To diff all stacks,
-run `cdk diff --profile cog`. CDK ignores `--all` for `diff` and prints a
+run `cdk diff --profile cognito`. CDK ignores `--all` for `diff` and prints a
 warning, but still diffs all stacks when none are specified. Bootstrap
 `us-east-1`, `us-east-2`, and `us-west-2` with the `lukach` qualifier if they are not
 already bootstrapped.
@@ -167,9 +253,9 @@ Its GitHub App installation must have access to `4n6ir/cognito` and permission
 to manage webhooks. Deploy the runner before relying on the workflow:
 
 ```sh
-cdk deploy CognitoStack --profile cog \
+cdk deploy CognitoStack --profile cognito \
   --parameters "CognitoStack:GitHubConnectionArn=$(aws codeconnections list-connections \
-    --profile cog --region us-east-2 \
+    --profile cognito --region us-east-2 \
     --query "Connections[?ConnectionName=='cognito' && ProviderType=='GitHub' && ConnectionStatus=='AVAILABLE'].ConnectionArn | [0]" \
     --output text)"
 ```
@@ -213,7 +299,7 @@ To start another run manually, use `gh workflow run cognito.yaml --ref main`.
 ### 1. Deploy and verify email
 
 ```sh
-cdk deploy --profile cog CognitoReplicaSesStack CognitoDomainStack
+cdk deploy --profile cognito CognitoReplicaSesStack CognitoDomainStack
 ```
 
 The domain stack manages the public `auth.4n6ir.com` hosted zone, the
@@ -225,9 +311,9 @@ not create a duplicate if another zone is already authoritative.
 Wait for DNS propagation and verify SES in **both** Regions:
 
 ```sh
-aws sesv2 get-email-identity --profile cog --region us-east-1 \
+aws sesv2 get-email-identity --profile cognito --region us-east-1 \
   --email-identity auth.4n6ir.com
-aws sesv2 get-email-identity --profile cog --region us-west-2 \
+aws sesv2 get-email-identity --profile cognito --region us-west-2 \
   --email-identity auth.4n6ir.com
 ```
 
@@ -237,19 +323,23 @@ In each response, confirm that `VerificationStatus` and
 in both Regions:
 
 ```sh
-aws sesv2 get-account --profile cog --region us-east-1
-aws sesv2 get-account --profile cog --region us-west-2
+aws sesv2 get-account --profile cognito --region us-east-1
+aws sesv2 get-account --profile cognito --region us-west-2
 ```
 
 Check `ProductionAccessEnabled` and `SendingEnabled`. CloudFormation stack
 completion alone does not establish SES verification or production access.
 
 Cognito sends codes from `no-reply@auth.4n6ir.com` with replies to
-`hello@4n6ir.com`. SES publishes bounce and complaint events to regional SNS
-topics, which send JSON notifications to that reply address. The stacks do not
-create an inbox. **Confirm both SNS subscription emails**, one per Region, and
-test both feedback paths before production; CloudFormation does not wait for
-subscription confirmation.
+`hello@4n6ir.com`; the stacks do not create an inbox. Each regional SES
+configuration publishes bounce, complaint, rejection, and delivery-delay
+events to EventBridge, then an encrypted SQS queue and Lambda store feedback
+in the regional `cognito-ses-feedback` DynamoDB table. Records expire after
+90 days; DynamoDB removes expired records asynchronously. The table stores
+recipient addresses, so access must be restricted. Failed events are retained
+in the regional dead-letter queue for 14 days. Monitor queue depth and test
+both regional feedback paths with the SES mailbox simulator before relying on
+them; email notifications are no longer sent.
 
 Both regional SES configuration sets enable Auto Validation with the
 SES-managed threshold. SES suppresses sends to addresses that fail validation;
@@ -264,7 +354,7 @@ Ensure `4n6ir.com` has a publicly resolvable A record for the Cognito custom
 domain prerequisite. Deploy the primary pool and register the replica first:
 
 ```sh
-cdk deploy --profile cog CognitoIdpStack CognitoReplicaKeyStack CognitoReplicaStack
+cdk deploy --profile cognito CognitoIdpStack CognitoReplicaKeyStack CognitoReplicaStack
 ```
 
 Wait for the primary risk settings to replicate to the secondary before deploying
@@ -273,9 +363,9 @@ commands using the `UserPoolId` stack output; the risk actions and templates
 must match, although the regional SES source ARN can differ:
 
 ```sh
-aws cognito-idp describe-risk-configuration --profile cog --region us-east-1 \
+aws cognito-idp describe-risk-configuration --profile cognito --region us-east-1 \
   --user-pool-id <user-pool-id>
-aws cognito-idp describe-risk-configuration --profile cog --region us-west-2 \
+aws cognito-idp describe-risk-configuration --profile cognito --region us-west-2 \
   --user-pool-id <user-pool-id>
 ```
 
@@ -287,8 +377,8 @@ risk configuration. Removing the custom resource does not reset the replica
 risk settings. Then deploy:
 
 ```sh
-cdk deploy --profile cog CognitoReplicaConfigurationStack CognitoCredentialsStack \
-  CognitoReplicaCredentialsParametersStack CognitoManagedLoginStack
+cdk deploy --profile cognito CognitoReplicaConfigurationStack CognitoCredentialsStack \
+  CognitoReplicaCredentialsParametersStack CognitoManagedLoginStack CognitoDashboardStack
 ```
 
 The replica registration stack is in `us-east-1`; its KMS replica key and
@@ -299,7 +389,8 @@ tags are managed by `CognitoReplicaConfigurationStack`. Changing creation tags
 requires resource replacement, which fails for a registered pool/Region pair.
 Do not rename or delete the replica to resolve a tag-only update failure.
 Before deployment, confirm that
-the `/account/domains`, `/account/agent`, `/account/beta`, and `/account/ioc` SSM parameters
+the `/account/domains`, `/account/agent`, `/account/beta`, `/account/ioc`,
+`/account/notify`, and `/account/ctlogs` SSM parameters
 exist in both Regions and each contains the corresponding destination account
 ID. The credentials stack depends on the primary key and replica configuration;
 the replica parameter stack depends on the credentials stack, replica
@@ -360,7 +451,7 @@ and can bypass MFA, so they are not enabled here.
 ## Registration abuse protection
 
 `CognitoIdpStack` attaches one regional AWS WAF web ACL directly to the primary
-`us-east-1` pool, protecting all four app clients together. The default action
+`us-east-1` pool, protecting all app clients together. The default action
 is Allow. Only registration and registration-code resend requests enter these
 rules, in priority order:
 
@@ -417,8 +508,9 @@ registrations before creation, but is not a guarantee against bot costs.
 
 An EventBridge rule in `us-east-1` invokes the cleanup Lambda every day at
 **23:00 UTC** (`cron(0 23 * * ? *)`). It paginates `ListUsers` with the
-`UNCONFIRMED` status filter, then disables and deletes those registrations in
-the primary pool. There is no age grace period: even a registration started
+`UNCONFIRMED` status filter, then disables those registrations, records their
+available signup events, and deletes them in the primary pool. There is no age
+grace period: even a registration started
 just before the run can be removed. The read replica in `us-west-2` has no
 cleanup schedule; primary deletions replicate there.
 
@@ -427,6 +519,14 @@ toward MAUs. `ListUsers` is eventually consistent, so a recently confirmed user
 can race with cleanup and have to register again. This is the accepted tradeoff
 for this cleanup policy. Profiles returned with other statuses are skipped.
 See [AWS MAU rules](https://docs.aws.amazon.com/cognito/latest/developerguide/quotas.html#monthly-active-users).
+
+The primary-region DynamoDB evidence table stores the account identifier,
+email when available, and signup events including any reported IP and device
+information. These are leads, not proof of abuse; events or fields may be
+absent. Records expire 30 days after collection; DynamoDB TTL deletion is
+asynchronous, so consumers must also check the expiration timestamp. The table
+is retained on stack deletion. If collecting or storing evidence fails, the
+invocation fails without deleting that account; it may already be disabled.
 
 Cleanup does **not** reverse MAU charges: a successful sign-up already counts
 as monthly activity, even if the user never confirms or is later deleted.
@@ -487,11 +587,11 @@ Regions; DNS alone does not establish which Region served a sign-in.
 1. Get the health-check ID and inspect its configuration:
 
    ```sh
-   HEALTH_CHECK_ID=$(aws cloudformation describe-stacks --profile cog \
+   HEALTH_CHECK_ID=$(aws cloudformation describe-stacks --profile cognito \
      --region us-east-1 --stack-name CognitoManagedLoginStack \
      --query "Stacks[0].Outputs[?OutputKey=='FailoverHealthCheckId'].OutputValue | [0]" \
      --output text)
-   aws route53 get-health-check --profile cog --health-check-id "$HEALTH_CHECK_ID"
+   aws route53 get-health-check --profile cognito --health-check-id "$HEALTH_CHECK_ID"
    ```
 
    Confirm the ID, hostname, and Cognito domain's routing configuration before
@@ -500,7 +600,7 @@ Regions; DNS alone does not establish which Region served a sign-in.
 2. Force the check unhealthy to request routing to `us-west-2`:
 
    ```sh
-   aws route53 update-health-check --profile cog --health-check-id "$HEALTH_CHECK_ID" \
+   aws route53 update-health-check --profile cognito --health-check-id "$HEALTH_CHECK_ID" \
      --disabled --inverted
    ```
 
@@ -512,7 +612,7 @@ Regions; DNS alone does not establish which Region served a sign-in.
 3. When `us-east-1` is healthy, restore automatic monitoring:
 
    ```sh
-   aws route53 update-health-check --profile cog --health-check-id "$HEALTH_CHECK_ID" \
+   aws route53 update-health-check --profile cognito --health-check-id "$HEALTH_CHECK_ID" \
      --no-disabled --no-inverted
    ```
 

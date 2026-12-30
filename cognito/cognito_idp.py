@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 from aws_cdk import (
     Acknowledgment,
@@ -14,6 +15,7 @@ from aws_cdk import (
     Validations,
     aws_certificatemanager as _acm,
     aws_cognito as _cognito,
+    aws_dynamodb as _dynamodb,
     aws_events as _events,
     aws_events_targets as _event_targets,
     aws_iam as _iam,
@@ -37,7 +39,8 @@ EMAIL_FROM_ADDRESS = "no-reply@auth.4n6ir.com"
 REPLICA_REGION = "us-west-2"
 LOG_RETENTION = _logs.RetentionDays.THIRTEEN_MONTHS
 SHARED_ACCOUNT_PARAMETERS = (
-    "/account/domains", "/account/agent", "/account/beta", "/account/ioc"
+    "/account/domains", "/account/agent", "/account/beta", "/account/ioc",
+    "/account/notify", "/account/ctlogs",
 )
 
 
@@ -635,6 +638,19 @@ class CognitoIdpStack(Stack):
             retention=_logs.RetentionDays.ONE_MONTH,
             removal_policy=RemovalPolicy.RETAIN,
         )
+        threat_table = _dynamodb.Table(
+            self,
+            "UnconfirmedSignupEvidence",
+            table_name="cognito-unconfirmed-signup-evidence",
+            partition_key=_dynamodb.Attribute(
+                name="account_id", type=_dynamodb.AttributeType.STRING
+            ),
+            billing_mode=_dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires",
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+        self.threat_table = threat_table
+        CfnOutput(self, "UnconfirmedSignupEvidenceTable", value=threat_table.table_name)
         cleanup = _lambda.Function(
             self,
             "UnconfirmedUserCleanup",
@@ -646,45 +662,17 @@ class CognitoIdpStack(Stack):
             retry_attempts=2,
             max_event_age=Duration.hours(2),
             log_group=cleanup_logs,
-            environment={"USER_POOL_ID": user_pool.ref},
-            code=_lambda.Code.from_inline(
-                "import logging\n"
-                "import os\n"
-                "import boto3\n"
-                "from botocore.config import Config\n"
-                "client = boto3.client('cognito-idp', config=Config(\n"
-                "    retries={'mode': 'standard', 'max_attempts': 8},\n"
-                "))\n"
-                "logger = logging.getLogger(__name__)\n"
-                "logger.setLevel(logging.INFO)\n"
-                "def handler(event, context):\n"
-                "    pool_id = os.environ['USER_POOL_ID']\n"
-                "    usernames = [\n"
-                "        user['Username']\n"
-                "        for page in client.get_paginator('list_users').paginate(\n"
-                "            UserPoolId=pool_id,\n"
-                "            Filter='cognito:user_status = \"UNCONFIRMED\"',\n"
-                "        )\n"
-                "        for user in page['Users']\n"
-                "        if user['UserStatus'] == 'UNCONFIRMED'\n"
-                "    ]\n"
-                "    deleted = 0\n"
-                "    for username in usernames:\n"
-                "        try:\n"
-                "            client.admin_disable_user(UserPoolId=pool_id, Username=username)\n"
-                "            client.admin_delete_user(UserPoolId=pool_id, Username=username)\n"
-                "        except client.exceptions.UserNotFoundException:\n"
-                "            logger.info('Skipped an already deleted user')\n"
-                "            continue\n"
-                "        deleted += 1\n"
-                "    logger.info('Deleted %s unconfirmed users', deleted)\n"
-                "    return {'deleted': deleted}\n"
+            environment={"USER_POOL_ID": user_pool.ref, "THREAT_TABLE": threat_table.table_name},
+            code=_lambda.Code.from_asset(
+                str(Path(__file__).resolve().parent.parent / "lambda_code" / "unconfirmed_cleanup")
             ),
         )
+        threat_table.grant_write_data(cleanup)
         cleanup.add_to_role_policy(
             _iam.PolicyStatement(
                 actions=[
                     "cognito-idp:ListUsers",
+                    "cognito-idp:AdminListUserAuthEvents",
                     "cognito-idp:AdminDisableUser",
                     "cognito-idp:AdminDeleteUser",
                 ],
@@ -728,6 +716,14 @@ class CognitoIdpStack(Stack):
             group_name="Indicator",
             description="Explicitly granted access to Indicator",
         )
+        for project in ("Identity", "Notification", "Certificate"):
+            _cognito.CfnUserPoolGroup(
+                self,
+                f"{project}Group",
+                user_pool_id=user_pool.ref,
+                group_name=project,
+                description=f"Explicitly granted access to {project}",
+            )
 
         session_tracking = _cognito.CfnUserPoolSessionConfigurationAttachment(
             self,
@@ -972,6 +968,9 @@ class CognitoCredentialsStack(Stack):
             ("Agent", "AgentAppClient", "AgentClientSession", ("https://agent.4n6ir.com",)),
             ("Beta", "BetaAppClient", "BetaClientSession", ("https://beta.4n6ir.com",)),
             ("Indicator", "IndicatorAppClient", "IndicatorClientSession", ("https://ioc.4n6ir.com",)),
+            ("Identity", "IdentityAppClient", "IdentityClientSession", ("https://iam.4n6ir.com",)),
+            ("Notification", "NotificationAppClient", "NotificationClientSession", ("https://alert.4n6ir.com",)),
+            ("Certificate", "CertificateAppClient", "CertificateClientSession", ("https://cert.4n6ir.com",)),
         ):
             client = _cognito.CfnUserPoolClient(
                 self,
@@ -1022,6 +1021,9 @@ class CognitoCredentialsStack(Stack):
         self.agent_client = clients["Agent"]
         self.beta_client = clients["Beta"]
         self.indicator_client = clients["Indicator"]
+        self.identity_client = clients["Identity"]
+        self.notification_client = clients["Notification"]
+        self.certificate_client = clients["Certificate"]
         key = _kms.Key.from_key_arn(
             self, "CredentialsKey", primary_encryption_key.attr_arn
         )
@@ -1102,6 +1104,9 @@ class CognitoManagedLoginStack(Stack):
         agent_client: _cognito.CfnUserPoolClient,
         beta_client: _cognito.CfnUserPoolClient,
         indicator_client: _cognito.CfnUserPoolClient,
+        identity_client: _cognito.CfnUserPoolClient,
+        notification_client: _cognito.CfnUserPoolClient,
+        certificate_client: _cognito.CfnUserPoolClient,
         replica_configuration_stack: CognitoReplicaConfigurationStack,
         **kwargs,
     ) -> None:
@@ -1254,6 +1259,9 @@ class CognitoManagedLoginStack(Stack):
             ("Agent", agent_client),
             ("Beta", beta_client),
             ("Indicator", indicator_client),
+            ("Identity", identity_client),
+            ("Notification", notification_client),
+            ("Certificate", certificate_client),
         ):
             project_branding = _cognito.CfnManagedLoginBranding(
                 self,
