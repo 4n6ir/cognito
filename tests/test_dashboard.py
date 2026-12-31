@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -46,6 +47,85 @@ class DashboardTest(unittest.TestCase):
         self.module.state = Mock()
         self.primary = Mock()
         self.module.clients = {"us-east-1": self.primary, "us-west-2": Mock()}
+
+    def test_dashboard_page_preserves_controls_and_allows_brand_image(self):
+        class Elements(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.elements = []
+
+            def handle_starttag(self, tag, attrs):
+                self.elements.append((tag, dict(attrs)))
+
+        with patch.object(self.module, "authenticate", return_value="admin"):
+            result = self.module.handler(event("/"), None)
+        document = Elements()
+        document.feed(result["body"])
+        self.assertIn("<h1>Manage IAM</h1>", result["body"])
+        ids = [attrs["id"] for _, attrs in document.elements if "id" in attrs]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertTrue({
+            "status", "logout", "group", "memberships", "groups", "group-users", "more-members",
+            "users", "more-users",
+            "events", "event-results", "feedback", "feedback-results", "refresh",
+            "capacity", "ips",
+        }.issubset(ids))
+        self.assertIn(("img", {
+            "src": "https://cdn.4n6ir.com/uglygreen.png", "alt": "4n6ir logo",
+        }), document.elements)
+        self.assertIn("img-src https://cdn.4n6ir.com", result["headers"]["content-security-policy"])
+
+    def test_dashboard_views_have_matching_controls_and_initial_visibility(self):
+        class Elements(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.elements = []
+
+            def handle_starttag(self, tag, attrs):
+                self.elements.append((tag, dict(attrs)))
+
+        document = Elements()
+        document.feed(self.module.page())
+        buttons = [attrs for tag, attrs in document.elements if tag == "button" and "data-view" in attrs]
+        self.assertIn('data-view="verified-view" aria-controls="verified-view" aria-pressed="false">Users</button>',
+                      self.module.page())
+        self.assertEqual([button["data-view"] for button in buttons],
+                         ["blocked-view", "group-view", "health-view", "login-view", "verified-view"])
+        sections = {attrs["id"]: attrs for tag, attrs in document.elements if tag == "section"}
+        for button in buttons:
+            selected = button["data-view"] == "health-view"
+            self.assertEqual(button["aria-controls"], button["data-view"])
+            self.assertEqual(button["aria-pressed"], "true" if selected else "false")
+            self.assertEqual("hidden" in sections[button["data-view"]], not selected)
+
+    def test_trusted_ips_appear_before_blocked_ips_without_reason_column(self):
+        page = self.module.page()
+        self.assertLess(page.index("<h3>Trusted IPs</h3>"), page.index("<h3>Blocked IPs</h3>"))
+        self.assertNotIn("<th>Reason</th>", page)
+
+    def test_group_options_are_alphabetical_with_dashboard_selected(self):
+        class Options(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.options = []
+                self.current = None
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "option":
+                    self.current = dict(attrs)
+
+            def handle_data(self, data):
+                if self.current is not None:
+                    self.options.append((data, self.current))
+
+            def handle_endtag(self, tag):
+                if tag == "option":
+                    self.current = None
+
+        document = Options()
+        document.feed(self.module.page())
+        self.assertEqual([name for name, _ in document.options], sorted(self.module.GROUPS))
+        self.assertEqual([name for name, attrs in document.options if "selected" in attrs], ["Dashboard"])
 
     def test_function_url_requires_identity_session(self):
         with patch.object(self.module, "authenticate", side_effect=self.module.AuthError("missing")):
@@ -142,6 +222,51 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(result["statusCode"], 400)
         self.primary.admin_add_user_to_group.assert_not_called()
 
+    def test_unblock_passes_evidence_to_ip_controls(self):
+        request = event("/api/unblock", "POST", {"ip": "8.8.8.8"})
+        with patch.object(self.module, "authenticate", return_value="admin"), \
+             patch.object(self.module.ip_controls, "unblock") as unblock:
+            response = self.module.handler(request, None)
+        self.assertEqual(response["statusCode"], 200)
+        unblock.assert_called_once_with(
+            self.primary, "pool", self.module.state, self.module.evidence, "8.8.8.8"
+        )
+
+    def test_trust_actions_require_origin_and_use_authenticated_actor(self):
+        for path, action in (("/api/trust", "trust"), ("/api/untrust", "untrust")):
+            request = event(path, "POST", {"ip": "8.8.8.8"})
+            with patch.object(self.module, "authenticate", return_value="admin"), \
+                 patch.object(self.module.ip_controls, action) as change:
+                self.assertEqual(self.module.handler(request, None)["statusCode"], 200)
+                change.assert_called_once_with(
+                    self.primary, "pool", self.module.state, self.module.evidence, "8.8.8.8"
+                )
+                request["headers"]["origin"] = "https://evil.example"
+                self.assertEqual(self.module.handler(request, None)["statusCode"], 400)
+                self.assertEqual(change.call_count, 1)
+
+    def test_overview_distinguishes_managed_blocks_from_external(self):
+        records = [
+            {"id": "block#8.8.8.8/32", "status": "active", "blocked_at": 1234},
+            {"id": "trust#1.0.0.1/32", "expires": 9999999999},
+            {"id": "trust#8.8.4.4/32", "expires": 1},
+        ]
+        counts = {"8.8.8.8": {"count": 2, "last_expires": 5000}}
+        with patch.object(self.module.ip_controls, "scan", return_value=iter(records)), \
+             patch.object(self.module.ip_controls, "recommendations", return_value=counts), \
+             patch.object(self.module, "cognito_read", return_value={"RiskConfiguration": {
+                 "RiskExceptionConfiguration": {"BlockedIPRangeList": ["8.8.8.8/32", "9.9.9.0/24"]},
+             }}):
+            overview = self.module.overview()
+        self.assertEqual(overview["trusted"], [{"ip": "1.0.0.1", "expires": 9999999999}])
+        self.assertEqual(overview["ips"][0]["reason"], "Unconfirmed signup evidence")
+        self.assertEqual(overview["ips"][0]["blocked_at"], 1234)
+        self.assertEqual(overview["ips"][0]["last_expires"], 5000)
+        self.assertTrue(overview["ips"][0]["can_trust"])
+        self.assertEqual(overview["ips"][1]["reason"], "External or unknown")
+        self.assertIsNone(overview["ips"][1]["blocked_at"])
+        self.assertFalse(overview["ips"][1]["can_trust"])
+
     def test_only_confirmed_verified_users_can_be_added_or_removed(self):
         self.primary.admin_get_user.return_value = {
             "Username": "target", "UserStatus": "UNCONFIRMED",
@@ -190,6 +315,37 @@ class DashboardTest(unittest.TestCase):
             "users": [{"username": "one", "email": "one@example.com"}],
             "next": "next",
         })
+
+    def test_group_member_listing_is_paginated_and_includes_all_members(self):
+        request = event("/api/group-members")
+        request["rawQueryString"] = "group=Beta&token=next%2Btoken"
+        page = {"Users": [
+            {"Username": "one", "UserStatus": "CONFIRMED", "Attributes": [
+                {"Name": "email", "Value": "one@example.com"},
+            ]},
+            {"Username": "two", "UserStatus": "UNCONFIRMED"},
+        ], "NextToken": "more"}
+        with patch.object(self.module, "authenticate", return_value="admin"), \
+             patch.object(self.module, "cognito_read", return_value=page) as read:
+            response = self.module.handler(request, None)
+        self.assertEqual(response["statusCode"], 200)
+        self.assertEqual(json.loads(response["body"]), {
+            "users": [
+                {"username": "one", "email": "one@example.com", "status": "CONFIRMED"},
+                {"username": "two", "email": "", "status": "UNCONFIRMED"},
+            ],
+            "next": "more",
+        })
+        read.assert_called_once_with("list_users_in_group", GroupName="Beta", Limit=60, NextToken="next+token")
+
+    def test_group_member_listing_rejects_invalid_queries(self):
+        with patch.object(self.module, "authenticate", return_value="admin"), \
+             patch.object(self.module, "cognito_read") as read:
+            for query in ("", "group=unknown", "group=Beta&group=Agent", "group=Beta&token=a&token=b"):
+                request = event("/api/group-members")
+                request["rawQueryString"] = query
+                self.assertEqual(self.module.handler(request, None)["statusCode"], 400)
+            read.assert_not_called()
 
     def test_feedback_reports_each_regions_health_and_sample_status(self):
         table = Mock()

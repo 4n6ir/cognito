@@ -2,12 +2,14 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timedelta, timezone
 
 import boto3
 from botocore.config import Config
 
 config = Config(retries={"mode": "standard", "max_attempts": 8})
 client = boto3.client("cognito-idp", config=config)
+eventbridge = boto3.client("events", region_name="us-east-2", config=config)
 table = boto3.resource("dynamodb", config=config).Table(os.environ["THREAT_TABLE"])
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -30,6 +32,7 @@ def signup_events(pool_id, username):
 
 def handler(event, context):
     pool_id = os.environ["USER_POOL_ID"]
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
     users = [
         user
         for page in client.get_paginator("list_users").paginate(
@@ -41,9 +44,16 @@ def handler(event, context):
     deleted = 0
     for user in users:
         username = user["Username"]
+        created = user.get("UserCreateDate")
+        if not isinstance(created, datetime) or created.tzinfo is None or created.utcoffset() is None:
+            logger.warning("Skipping unconfirmed user with missing or invalid creation date: %s", username)
+            continue
+        if created > cutoff:
+            continue
         try:
             client.admin_disable_user(UserPoolId=pool_id, Username=username)
-            recorded_at = int(time.time())
+            recorded_at_ns = time.time_ns()
+            recorded_at = recorded_at_ns // 1_000_000_000
             attributes = {
                 attribute["Name"]: attribute["Value"]
                 for attribute in user["Attributes"]
@@ -53,6 +63,7 @@ def handler(event, context):
                 "account_id": attributes["sub"],
                 "username": username,
                 "recorded_at": recorded_at,
+                "recorded_at_ns": recorded_at_ns,
                 "expires": recorded_at + 30 * 24 * 60 * 60,
                 "signup_events": json.dumps(events, default=str),
             }
@@ -65,4 +76,12 @@ def handler(event, context):
             continue
         deleted += 1
     logger.info("Deleted %s unconfirmed users", deleted)
+    result = eventbridge.put_events(Entries=[{
+        "Source": "cognito.unconfirmed-cleanup",
+        "DetailType": "Unconfirmed cleanup completed",
+        "Detail": "{}",
+        "EventBusName": "default",
+    }])
+    if result["FailedEntryCount"]:
+        raise RuntimeError("Could not request IP block reconciliation")
     return {"deleted": deleted}

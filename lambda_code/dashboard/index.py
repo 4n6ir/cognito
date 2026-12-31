@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -55,7 +56,8 @@ def response(status, body="", *, content_type="text/html; charset=utf-8", locati
         "content-type": content_type,
         "content-security-policy": (
             "default-src 'none'; script-src 'self'; connect-src 'self'; "
-            "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+            "style-src 'unsafe-inline'; img-src https://cdn.4n6ir.com; "
+            "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         ),
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
@@ -229,18 +231,34 @@ def authenticate(event):
 def overview():
     now = int(time.time())
     counts = ip_controls.recommendations(evidence, now)
-    managed = {item["id"][6:] for item in ip_controls.scan(state) if item["id"].startswith("block#")}
+    records = list(ip_controls.scan(state))
+    managed = {item["id"][6:]: item for item in records if item["id"].startswith("block#")}
+    trusted = [
+        {"ip": cidr.split("/")[0], "expires": expires}
+        for cidr, expires in sorted(ip_controls.active_trusts(state, records, now).items())
+    ]
     risk = cognito_read("describe_risk_configuration")["RiskConfiguration"]
     blocked = (risk.get("RiskExceptionConfiguration") or {}).get("BlockedIPRangeList") or []
+    networks = [(cidr, ipaddress.ip_network(cidr, strict=False)) for cidr in blocked]
     summaries = []
-    for address, item in sorted(counts.items(), key=lambda pair: (-pair[1]["count"], pair[0])):
-        cidr = ip_controls.host_range(address)
+    for cidr, network in networks:
+        address = str(network.network_address)
+        item = counts.get(address) if network.num_addresses == 1 else None
+        record = managed.get(cidr)
+        automatic = record and record.get("status") in ("active", "pending")
         summaries.append({
-            "ip": address, "accounts": item["count"], "recommended": item["count"] >= 3,
-            "blocked": cidr in blocked, "managed": cidr in managed,
-            "last_expires": item["last_expires"],
+            "ip": address if network.num_addresses == 1 else cidr,
+            "reason": "Unconfirmed signup evidence" if automatic else "External or unknown",
+            "blocked_at": int(record["blocked_at"]) if automatic and "blocked_at" in record else None,
+            "last_expires": item["last_expires"] if automatic and item else None,
+            "can_trust": bool(automatic) and network.num_addresses == 1 and network.network_address.is_global,
+            "overlaps": [
+                other for other, other_network in networks
+                if network.num_addresses == 1 and other_network.num_addresses > 1
+                and network.network_address in other_network
+            ],
         })
-    return {"ips": summaries, "blocked": blocked, "managed": sorted(managed)}
+    return {"ips": summaries, "trusted": trusted}
 
 
 def feedback():
@@ -350,6 +368,26 @@ def users(event):
     return {"users": result, "next": page.get("PaginationToken")}
 
 
+def group_members(event):
+    query = parse_qs(event.get("rawQueryString", ""), keep_blank_values=True)
+    groups = query.get("group", [])
+    tokens = query.get("token", [])
+    if len(groups) != 1 or groups[0] not in GROUPS or len(tokens) > 1:
+        raise ValueError("Invalid group or pagination token")
+    arguments = {"GroupName": groups[0], "Limit": 60}
+    if tokens and tokens[0]:
+        arguments["NextToken"] = tokens[0]
+    page = cognito_read("list_users_in_group", **arguments)
+    members = []
+    for user in page["Users"]:
+        attributes = {attribute["Name"]: attribute["Value"] for attribute in user.get("Attributes", [])}
+        members.append({
+            "username": user["Username"], "email": attributes.get("email", ""),
+            "status": user.get("UserStatus", "Unknown"),
+        })
+    return {"users": members, "next": page.get("NextToken")}
+
+
 def change_group(payload, actor):
     username = payload.get("username")
     group = payload.get("group")
@@ -383,33 +421,101 @@ def post_data(event):
 
 
 def page():
-    group_options = "".join(f"<option>{html.escape(group)}</option>" for group in GROUPS)
+    group_options = "".join(
+        f"<option{' selected' if group == 'Dashboard' else ''}>{html.escape(group)}</option>"
+        for group in sorted(GROUPS)
+    )
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Identity administration</title>
-<style>body{{font:16px sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}}
-label,button,input,select{{font:inherit}} label{{display:block;margin:.7rem 0}}
-button{{margin:.3rem}}table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:.4rem;border-bottom:1px solid #ccc}}
-input{{max-width:100%}} .warning{{color:#8a3400}}</style></head>
-<body><h1>Identity administration</h1><p>Changes apply to the primary user pool.</p>
-<button id="logout" type="button">Sign out</button><p id="status" role="status"></p>
-<h2>Group membership</h2><form id="group">
-<label>Cognito username or user ID <input name="username" maxlength="128" required></label>
-<label>Group <select name="group">{group_options}</select></label>
-<button name="action" value="add">Add</button><button name="action" value="remove">Remove</button></form>
-<button id="memberships" type="button">View selected user's groups</button><p id="groups"></p>
-<h3>Confirmed users with verified email</h3><ul id="users"></ul>
-<button id="more-users" type="button">Load users</button>
-<h2>Successful sign-ins</h2><form id="events">
-<label>Cognito username or user ID <input name="username" maxlength="128" required></label>
-<button>View recent sign-ins</button></form><pre id="event-results"></pre>
-<h2>SES health and feedback (90 days)</h2><p>Counts and events are from a sample of at most 1,000 records per Region.</p>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Manage IAM | 4n6ir.com</title>
+<link rel="icon" href="https://cdn.4n6ir.com/favicon.ico" type="image/x-icon">
+<style>
+*{{box-sizing:border-box}}
+body{{margin:0;padding:50px;background:#fff;color:#727272;font:14px/1.5 "Noto Sans","Helvetica Neue",Helvetica,Arial,sans-serif}}
+.wrapper{{max-width:860px;min-height:calc(100vh - 100px);margin:auto;display:flex;flex-direction:column}}
+.topbar{{display:flex;justify-content:flex-end;align-items:center;min-height:32px;margin-bottom:20px}}
+.layout{{display:grid;grid-template-columns:270px minmax(0,500px);justify-content:space-between;gap:40px}}
+.brand img{{display:block;width:270px;max-width:100%}}
+main{{min-width:0;padding-bottom:50px}}
+h1,h2,h3{{color:#393939;line-height:1.2}}
+h1{{font-size:21px;margin:0 0 20px}}h2{{font-size:18px;margin:0 0 16px}}h3{{font-size:15px;margin:20px 0 10px}}
+p{{margin:0 0 20px}}section{{margin-top:30px}}footer{{margin-top:auto}}
+button,input,select{{font:inherit}}button{{cursor:pointer}}
+button,input,select{{min-height:44px;border:1px solid #b9c5cc;border-radius:6px;padding:10px 12px}}
+button{{background:#f8fafb;color:#267cb9}}button:hover{{background:#eef4f7}}
+button:disabled{{opacity:.45;cursor:not-allowed}}button.primary{{background:#267cb9;border-color:#267cb9;color:#fff}}
+.signout{{min-height:0;border:0;padding:0;background:none;color:#267cb9}}
+.signout:hover{{background:none;color:#069;text-decoration:underline}}
+button:focus-visible,input:focus-visible,select:focus-visible{{outline:2px solid #267cb9;outline-offset:3px}}
+label{{display:block;color:#393939;font-weight:600;margin:0 0 12px}}
+input,select{{display:block;width:100%;margin-top:8px;background:#fff;color:#393939;font-size:16px;font-weight:400}}
+.actions{{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}}
+.views{{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}}
+.views button[aria-pressed="true"]{{background:#267cb9;border-color:#267cb9;color:#fff}}
+.hint{{font-size:13px}}.status{{overflow-wrap:anywhere}}.status:empty{{display:none}}
+.notice{{padding:16px 20px;margin-bottom:16px;border:1px solid #d5e0e7;border-radius:8px;background:#f8fafb}}
+.notice p{{margin:0}}
+.result-card{{padding:16px;margin-top:16px;border:1px solid #d5e0e7;border-radius:8px;background:#f8fafb}}
+.result-card h3{{margin-top:0}}.result-card h4{{color:#393939;margin:16px 0 8px}}
+.result-card dl{{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin:0}}
+.result-card dt{{font-weight:600;color:#393939}}.result-card dd{{margin:0;overflow-wrap:anywhere}}
+.result-card li{{display:block}}.result-card p:last-child{{margin-bottom:0}}
+ul{{list-style:none;padding:0;margin:0 0 16px;border-top:1px solid #e5e5e5}}
+li{{display:flex;align-items:center;justify-content:space-between;gap:8px;overflow-wrap:anywhere;padding:6px 0;border-bottom:1px solid #e5e5e5}}
+#users button{{text-align:left;overflow-wrap:anywhere}}
+pre{{max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafb;border:1px solid #e5e5e5;border-radius:6px;padding:16px;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}}
+pre:empty{{display:none}}.table-wrap{{overflow-x:auto}}
+table{{border-collapse:collapse;width:100%;min-width:500px;text-align:left}}th,td{{padding:10px 8px;border-bottom:1px solid #e5e5e5;vertical-align:middle}}
+th{{color:#393939}}td{{overflow-wrap:anywhere}}
+.ip-actions{{display:flex;gap:8px;white-space:nowrap}}
+.ip-actions button{{padding:8px 12px}}
+.ip-actions .trust{{background:#edf7f1;border-color:#a6cfb5;color:#226b40}}
+.ip-actions .trust:hover{{background:#dcefe3}}
+@media(max-width:960px){{.layout{{grid-template-columns:1fr;gap:20px}}main{{border:solid #e5e5e5;border-width:1px 0;padding:20px 0;margin-bottom:20px}}}}
+@media(max-width:480px){{body{{padding:15px}}.wrapper{{min-height:calc(100vh - 30px)}}.brand img{{margin:auto}}}}
+</style></head>
+<body><div class="wrapper">
+<div class="topbar"><button class="signout" id="logout" type="button">Sign out</button></div>
+<div class="layout"><header class="brand"><img src="https://cdn.4n6ir.com/uglygreen.png" alt="4n6ir logo"></header>
+<main><h1>Manage IAM</h1><p>Changes apply to the primary user pool.</p>
+<nav class="views" aria-label="Manage IAM views">
+<button type="button" data-view="blocked-view" aria-controls="blocked-view" aria-pressed="false">Blocked</button>
+<button type="button" data-view="group-view" aria-controls="group-view" aria-pressed="false">Groups</button>
+<button type="button" data-view="health-view" aria-controls="health-view" aria-pressed="true">Health</button>
+<button type="button" data-view="login-view" aria-controls="login-view" aria-pressed="false">Logins</button>
+<button type="button" data-view="verified-view" aria-controls="verified-view" aria-pressed="false">Users</button>
+</nav>
+<p id="status" class="status" role="status" aria-live="polite"></p>
+<section id="group-view" aria-labelledby="group-heading" hidden><h2 id="group-heading">Group membership</h2><form id="group">
+<label>Cognito username or user ID<input name="username" maxlength="128" required></label>
+<label>Group<select name="group">{group_options}</select></label>
+<div class="actions"><button class="primary" name="action" value="add">Add</button>
+<button name="action" value="remove">Remove</button></div></form>
+<div class="actions"><button id="memberships" type="button">View users in selected group</button></div>
+<p id="groups" class="status" role="status"></p><ul id="group-users"></ul>
+<button id="more-members" type="button" hidden>Load more group users</button></section>
+<section id="verified-view" aria-labelledby="verified-heading" hidden>
+<h2 id="verified-heading">Confirmed users with verified email</h2>
+<p class="hint">Select a user to manage their groups.</p><ul id="users"></ul>
+<button id="more-users" type="button">Load users</button></section>
+<section id="health-view" aria-labelledby="feedback-heading"><h2 id="feedback-heading">SES health and feedback (90 days)</h2>
+<p class="hint">Counts and events are from a sample of at most 1,000 records per Region.</p>
 <button id="feedback" type="button">Refresh SES feedback</button>
-<pre id="feedback-results"></pre>
-<h2>Unverified signup IPs</h2><p class="warning">An unverified signup is not proof of abuse.
-Addresses shared by legitimate users can be blocked. Recommendations require three accounts in 30 days.</p>
-<button id="refresh" type="button">Refresh</button><p id="capacity"></p>
-<table><thead><tr><th>IP</th><th>Accounts</th><th>Recommendation</th><th>Action</th></tr></thead>
-<tbody id="ips"></tbody></table><h3>Current blocked ranges</h3><ul id="blocked"></ul>
+<div id="feedback-results" aria-live="polite"></div></section>
+<section id="login-view" aria-labelledby="events-heading" hidden><h2 id="events-heading">Successful sign-ins</h2><form id="events">
+<label>Cognito username or user ID<input name="username" maxlength="128" required></label>
+<button type="submit">View recent sign-ins</button></form><div id="event-results" aria-live="polite"></div></section>
+<section id="blocked-view" aria-labelledby="ips-heading" hidden><h2 id="ips-heading">IP Controls</h2>
+<h3>Trusted IPs</h3><p class="hint">Trust expires after 30 days and excludes IPs from automatic blocking only. Other Cognito protections still apply.</p>
+<ul id="trusted"></ul>
+<h3>Blocked IPs</h3>
+<div class="notice"><p>Recent unconfirmed signup IPs are blocked automatically for up to 30 days after
+the latest evidence. An unconfirmed signup is not proof of abuse; shared IPs can affect legitimate users.</p></div>
+<div class="actions"><button id="refresh" type="button">Refresh</button></div><p id="capacity" class="status"></p>
+<div class="table-wrap"><table><thead><tr><th>Address</th><th>Blocked (UTC)</th><th>Expires (UTC)</th><th>Action</th></tr></thead>
+<tbody id="ips"></tbody></table></div></section>
+<noscript>JavaScript is required to use the dashboard and sign out.</noscript>
+</main></div><footer><p>&copy; {datetime.now(timezone.utc).year} 4n6ir.com</p></footer></div>
 <script src="/app.js" defer></script></body></html>"""
 
 
@@ -439,6 +545,8 @@ def handler(event, context):
             return json_response(200, feedback())
         if method == "GET" and path == "/api/users":
             return json_response(200, users(event))
+        if method == "GET" and path == "/api/group-members":
+            return json_response(200, group_members(event))
         if method == "POST":
             data = post_data(event)
             if path == "/logout":
@@ -462,14 +570,16 @@ def handler(event, context):
                 return json_response(200, {"groups": group_names(username)})
             if path == "/api/events":
                 return json_response(200, signin_events(data.get("username")))
-            if path in ("/api/block", "/api/unblock"):
+            if path in ("/api/unblock", "/api/trust", "/api/untrust"):
                 address = data.get("ip")
                 if not isinstance(address, str):
                     raise ValueError("IP address required")
-                if path == "/api/block":
-                    ip_controls.block(clients["us-east-1"], pool_id, state, evidence, address)
-                else:
-                    ip_controls.unblock(clients["us-east-1"], pool_id, state, address)
+                action = {
+                    "/api/unblock": ip_controls.unblock,
+                    "/api/trust": ip_controls.trust,
+                    "/api/untrust": ip_controls.untrust,
+                }[path]
+                action(clients["us-east-1"], pool_id, state, evidence, address)
                 LOG.info("IP change actor=%s action=%s ip=%s", actor, path, address)
                 return json_response(200, {"ok": True})
         return response(404, "Not found.")

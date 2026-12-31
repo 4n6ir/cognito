@@ -2,6 +2,8 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -228,8 +230,21 @@ class CognitoClientTest(unittest.TestCase):
         )
         pool = Template.from_stack(stack).to_json()["Resources"]["UserPool"]["Properties"]
         message = pool["VerificationMessageTemplate"]["EmailMessage"]
-        self.assertIn("{####}", message)
-        self.assertIn("Never share", message)
+        class TextContent(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.text = []
+
+            def handle_data(self, data):
+                self.text.append(data)
+
+        content = TextContent()
+        content.feed(message)
+        text = " ".join(content.text)
+        self.assertEqual(text.count("{####}"), 1)
+        self.assertNotIn("verification code", text.lower())
+        self.assertIn("Never share", text)
+        self.assertIn("didn't request", text)
 
     def test_confirmation_role_can_use_pool_key_through_cognito(self):
         app = App()
@@ -424,7 +439,9 @@ class UnconfirmedCleanupTest(unittest.TestCase):
             {"Name": "sub", "Value": "account-sub"},
             {"Name": "email", "Value": "person@example.com"},
         ]
+        self.created = datetime(1970, 1, 1, tzinfo=timezone.utc)
         self.client.admin_list_user_auth_events.return_value = {"AuthEvents": []}
+        self.client.put_events.return_value = {"FailedEntryCount": 0}
         environment = patch.dict(os.environ, {
             "USER_POOL_ID": "pool-id", "THREAT_TABLE": "threat-table",
         })
@@ -442,12 +459,14 @@ class UnconfirmedCleanupTest(unittest.TestCase):
         self.client.get_paginator.return_value.paginate.return_value = [
             {"Users": []},
             {"Users": [
-                {"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes},
+                {"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+                 "UserCreateDate": self.created},
                 {"Username": "confirmed", "UserStatus": "CONFIRMED"},
                 {"Username": "password-reset", "UserStatus": "FORCE_CHANGE_PASSWORD"},
             ]},
             {"Users": [
-                {"Username": "disabled", "UserStatus": "UNCONFIRMED", "Enabled": False, "Attributes": self.attributes},
+                {"Username": "disabled", "UserStatus": "UNCONFIRMED", "Enabled": False,
+                 "Attributes": self.attributes, "UserCreateDate": self.created},
             ]},
         ]
         self.assertEqual(self.handler({}, None), {"deleted": 2})
@@ -469,7 +488,8 @@ class UnconfirmedCleanupTest(unittest.TestCase):
 
     def test_saves_paginated_signup_evidence_before_deletion(self):
         self.client.get_paginator.return_value.paginate.return_value = [
-            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+                        "UserCreateDate": self.created}]},
         ]
         self.client.admin_list_user_auth_events.side_effect = [
             {"AuthEvents": [
@@ -479,11 +499,12 @@ class UnconfirmedCleanupTest(unittest.TestCase):
             ], "NextToken": "next"},
             {"AuthEvents": [{"EventType": "ResendCode"}]},
         ]
-        with patch("time.time", return_value=1000):
+        with patch("time.time_ns", return_value=1000_000_000_000):
             self.assertEqual(self.handler({}, None), {"deleted": 1})
         item = self.table.put_item.call_args.kwargs["Item"]
         self.assertEqual(item["account_id"], "account-sub")
         self.assertEqual(item["recorded_at"], 1000)
+        self.assertEqual(item["recorded_at_ns"], 1000_000_000_000)
         self.assertEqual(item["email"], "person@example.com")
         self.assertEqual(item["expires"], 1000 + 30 * 24 * 60 * 60)
         self.assertEqual(json.loads(item["signup_events"]), [{
@@ -497,7 +518,8 @@ class UnconfirmedCleanupTest(unittest.TestCase):
 
     def test_evidence_failure_does_not_delete(self):
         self.client.get_paginator.return_value.paginate.return_value = [
-            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+                        "UserCreateDate": self.created}]},
         ]
         self.table.put_item.side_effect = RuntimeError("storage unavailable")
         with self.assertRaisesRegex(RuntimeError, "storage unavailable"):
@@ -508,7 +530,8 @@ class UnconfirmedCleanupTest(unittest.TestCase):
     def test_already_removed_users_do_not_stop_cleanup(self):
         self.client.get_paginator.return_value.paginate.return_value = [
             {"Users": [
-                {"Username": username, "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}
+                {"Username": username, "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+                 "UserCreateDate": self.created}
                 for username in ("gone-before-disable", "gone-before-delete", "unfinished")
             ]},
         ]
@@ -523,7 +546,8 @@ class UnconfirmedCleanupTest(unittest.TestCase):
 
     def test_unexpected_disable_errors_fail_without_deleting(self):
         self.client.get_paginator.return_value.paginate.return_value = [
-            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+                        "UserCreateDate": self.created}]},
         ]
         self.client.admin_disable_user.side_effect = RuntimeError("access denied")
         with self.assertRaisesRegex(RuntimeError, "access denied"):
@@ -532,11 +556,60 @@ class UnconfirmedCleanupTest(unittest.TestCase):
 
     def test_unexpected_delete_errors_fail_the_invocation(self):
         self.client.get_paginator.return_value.paginate.return_value = [
-            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes}]},
+            {"Users": [{"Username": "unfinished", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+                        "UserCreateDate": self.created}]},
         ]
         self.client.admin_delete_user.side_effect = RuntimeError("service unavailable")
         with self.assertRaisesRegex(RuntimeError, "service unavailable"):
             self.handler({}, None)
+
+    def test_requests_reconciliation_after_cleanup_and_reports_event_failure(self):
+        self.client.get_paginator.return_value.paginate.return_value = [{"Users": []}]
+        self.assertEqual(self.handler({}, None), {"deleted": 0})
+        self.client.put_events.assert_called_once_with(Entries=[{
+            "Source": "cognito.unconfirmed-cleanup",
+            "DetailType": "Unconfirmed cleanup completed",
+            "Detail": "{}",
+            "EventBusName": "default",
+        }])
+        self.client.put_events.return_value = {"FailedEntryCount": 1}
+        with self.assertRaisesRegex(RuntimeError, "reconciliation"):
+            self.handler({}, None)
+
+    def test_only_cleans_unconfirmed_users_at_least_one_hour_old(self):
+        fixed_now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 31, 12, 0, tzinfo=tz)
+
+        cutoff = fixed_now - timedelta(hours=1)
+        users = [
+            {"Username": name, "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+             "UserCreateDate": FixedDatetime.fromtimestamp(created.timestamp(), timezone.utc)}
+            for name, created in (
+                ("older", cutoff - timedelta(seconds=1)),
+                ("exactly-one-hour", cutoff),
+                ("too-new", cutoff + timedelta(microseconds=1)),
+                ("future", fixed_now + timedelta(seconds=1)),
+            )
+        ]
+        users.extend([
+            {"Username": "missing", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes},
+            {"Username": "naive", "UserStatus": "UNCONFIRMED", "Attributes": self.attributes,
+             "UserCreateDate": FixedDatetime(2020, 1, 1)},
+        ])
+        self.client.get_paginator.return_value.paginate.return_value = [{"Users": users}]
+        with patch.dict(self.handler.__globals__, {"datetime": FixedDatetime}), \
+             self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.handler({}, None), {"deleted": 2})
+        self.assertEqual(self.client.admin_disable_user.call_args_list, [
+            call(UserPoolId="pool-id", Username="older"),
+            call(UserPoolId="pool-id", Username="exactly-one-hour"),
+        ])
+        self.assertEqual(self.table.put_item.call_count, 2)
+        self.assertEqual(len(logs.output), 2)
 
     def test_primary_schedule_and_permissions_are_scoped_to_the_pool(self):
         properties = self.function["Properties"]
@@ -558,7 +631,7 @@ class UnconfirmedCleanupTest(unittest.TestCase):
         ]
         self.assertEqual(len(rules), 1)
         rule = rules[0]["Properties"]
-        self.assertEqual(rule["ScheduleExpression"], "cron(0 23 * * ? *)")
+        self.assertEqual(rule["ScheduleExpression"], "cron(0 * * * ? *)")
         self.assertEqual(rule["State"], "ENABLED")
         self.assertEqual(rule["Targets"][0]["Arn"], {"Fn::GetAtt": [self.function_id, "Arn"]})
         role_id = properties["Role"]["Fn::GetAtt"][0]
@@ -578,6 +651,8 @@ class UnconfirmedCleanupTest(unittest.TestCase):
             },
         )
         self.assertEqual(cognito["Resource"], {"Fn::GetAtt": ["UserPool", "Arn"]})
+        publish = next(statement for statement in statements if "events:PutEvents" in statement["Action"])
+        self.assertIn(":events:us-east-2:123456789012:event-bus/default", json.dumps(publish["Resource"]))
         key_use = next(statement for statement in statements if "kms:Decrypt" in statement["Action"])
         self.assertEqual(key_use["Resource"], {"Fn::GetAtt": ["UserPoolEncryptionKey", "Arn"]})
         self.assertEqual(
@@ -648,7 +723,26 @@ class LoggingAndIssuerTest(unittest.TestCase):
             env=Environment(account="123456789012", region="us-east-2"),
             cross_region_references=True,
         )
-        dashboard_resources = Template.from_stack(dashboard).to_json()["Resources"]
+        dashboard_template = Template.from_stack(dashboard).to_json()
+        dashboard_resources = dashboard_template["Resources"]
+        cleanup_rule = next(
+            resource for resource in dashboard_resources.values()
+            if resource["Type"] == "AWS::Events::Rule"
+            and resource["Properties"].get("EventPattern", {}).get("source") == ["cognito.unconfirmed-cleanup"]
+        )
+        self.assertEqual(cleanup_rule["Properties"]["EventPattern"]["detail-type"],
+                         ["Unconfirmed cleanup completed"])
+        self.assertEqual(json.loads(cleanup_rule["Properties"]["Targets"][0]["Input"]), {"action": "reconcile"})
+        group_read_statements = [
+            statement
+            for resource in dashboard_resources.values()
+            if resource["Type"] == "AWS::IAM::Policy"
+            for statement in resource["Properties"]["PolicyDocument"]["Statement"]
+            if "cognito-idp:ListUsersInGroup" in statement.get("Action", [])
+        ]
+        self.assertEqual(len(group_read_statements), 2)
+        self.assertIn("us-east-1", json.dumps(group_read_statements))
+        self.assertIn("us-west-2", json.dumps(group_read_statements))
         self.assertFalse(any(
             resource["Type"] == "AWS::CloudWatch::Alarm"
             for resource in dashboard_resources.values()
@@ -663,11 +757,33 @@ class LoggingAndIssuerTest(unittest.TestCase):
         self.assertEqual(function["Properties"]["Timeout"], 29)
         self.assertNotIn("EphemeralStorage", function["Properties"])
         self.assertEqual(function["Properties"]["ReservedConcurrentExecutions"], 1)
-        self.assertFalse(any(
-            resource["Type"] == "AWS::Lambda::Permission"
+        account_parameter = next(
+            name for name, parameter in dashboard_template["Parameters"].items()
+            if parameter.get("Default") == "/account/domains"
+            and parameter.get("Type") == "AWS::SSM::Parameter::Value<String>"
+        )
+        distribution_arn = {"Fn::Join": ["", [
+            "arn:", {"Ref": "AWS::Partition"}, ":cloudfront::",
+            {"Ref": account_parameter}, ":distribution/E191QX8KEQOEJJ",
+        ]]}
+        permissions = [
+            resource["Properties"] for resource in dashboard_resources.values()
+            if resource["Type"] == "AWS::Lambda::Permission"
             and resource["Properties"].get("Principal") == "cloudfront.amazonaws.com"
-            for resource in dashboard_resources.values()
-        ))
+        ]
+        self.assertEqual(len(permissions), 2)
+        function_id = next(name for name, resource in dashboard_resources.items() if resource is function)
+        common = {
+            "FunctionName": {"Fn::GetAtt": [function_id, "Arn"]},
+            "Principal": "cloudfront.amazonaws.com",
+            "SourceArn": distribution_arn,
+        }
+        self.assertIn({
+            **common, "Action": "lambda:InvokeFunctionUrl", "FunctionUrlAuthType": "AWS_IAM",
+        }, permissions)
+        self.assertIn({
+            **common, "Action": "lambda:InvokeFunction", "InvokedViaFunctionUrl": True,
+        }, permissions)
         primary_resources = Template.from_stack(primary).to_json()["Resources"]
         primary_risk = primary_resources["UserPoolRiskConfiguration"]["Properties"]
         self.assertEqual(primary_risk["ClientId"], "ALL")

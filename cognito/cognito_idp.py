@@ -305,6 +305,21 @@ def _add_log_delivery(
     return log_group, log_delivery
 
 
+def _email_html(content: str) -> str:
+    return (
+        '<!doctype html><html lang="en"><head>'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '</head><body style="margin:0;padding:24px;background:#fff;'
+        'color:#727272;font:16px/1.5 Arial,Helvetica,sans-serif;">'
+        '<table role="presentation" style="width:100%;max-width:500px;'
+        'margin:0 auto;border-collapse:collapse;"><tr><td>'
+        '<img src="https://cdn.4n6ir.com/uglygreen.png" alt="" width="180" '
+        'style="display:block;max-width:100%;height:auto;margin-bottom:24px;">'
+        f'{content}'
+        '</td></tr></table></body></html>'
+    )
+
+
 def _risk_configuration(ses_identity_arn: str) -> dict:
     return {
         "CompromisedCredentialsRiskConfiguration": {
@@ -322,7 +337,18 @@ def _risk_configuration(ses_identity_arn: str) -> dict:
                 "From": EMAIL_FROM_ADDRESS,
                 "ReplyTo": EMAIL_REPLY_TO_ADDRESS,
                 "BlockEmail": {
-                    "Subject": "A 4n6ir sign-in attempt was blocked",
+                    "Subject": "4n6ir Sign-In Blocked",
+                    "HtmlBody": _email_html(
+                        '<p style="margin:0 0 16px;">We blocked a sign-in attempt '
+                        'because it appeared risky.</p>'
+                        '<p style="margin:0 0 16px;">If this was you, please contact '
+                        '<a href="mailto:hello@4n6ir.com" style="color:#267cb9;">'
+                        'hello@4n6ir.com</a> for help.</p>'
+                        '<p style="margin:0 0 16px;">If it wasn\'t you, reset your '
+                        'password and contact us.</p>'
+                        '<p style="margin:0;">Never share your password or '
+                        'verification codes.</p>'
+                    ),
                     "TextBody": (
                         "We blocked a sign-in attempt because it appeared risky. "
                         "If this was you, please contact hello@4n6ir.com for help. "
@@ -479,11 +505,15 @@ class CognitoIdpStack(Stack):
             verification_message_template=(
                 _cognito.CfnUserPool.VerificationMessageTemplateProperty(
                     default_email_option="CONFIRM_WITH_CODE",
-                    email_subject="Confirm your 4n6ir account",
-                    email_message=(
-                        "Your 4n6ir verification code is <strong>{####}</strong>."
-                        "<br><br>Enter this code to continue. Never share it with anyone."
-                        "<br><br>If you didn't request this code, you can ignore this email."
+                    email_subject="4n6ir Verification Code",
+                    email_message=_email_html(
+                        '<p style="margin:0 0 16px;">Enter this code to continue:</p>'
+                        '<p style="margin:0 0 20px;padding:16px 20px;background:#f8fafb;'
+                        'border:1px solid #d5e0e7;border-radius:8px;color:#393939;'
+                        'font-size:24px;font-weight:bold;letter-spacing:2px;">{####}</p>'
+                        '<p style="margin:0 0 16px;">Never share this code with anyone.</p>'
+                        '<p style="margin:0;">If you didn\'t request this code, '
+                        'you can ignore this email.</p>'
                     ),
                 )
             ),
@@ -668,6 +698,13 @@ class CognitoIdpStack(Stack):
             ),
         )
         threat_table.grant_write_data(cleanup)
+        cleanup.add_to_role_policy(_iam.PolicyStatement(
+            actions=["events:PutEvents"],
+            resources=[self.format_arn(
+                service="events", region="us-east-2", resource="event-bus",
+                resource_name="default", arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+            )],
+        ))
         cleanup.add_to_role_policy(
             _iam.PolicyStatement(
                 actions=[
@@ -683,7 +720,7 @@ class CognitoIdpStack(Stack):
         _events.Rule(
             self,
             "UnconfirmedUserCleanupSchedule",
-            schedule=_events.Schedule.cron(minute="0", hour="23"),
+            schedule=_events.Schedule.cron(minute="0"),
             enabled=True,
             targets=[_event_targets.LambdaFunction(cleanup)],
         )

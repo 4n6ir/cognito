@@ -2,6 +2,8 @@ import ipaddress
 import json
 import time
 
+TRUST_SECONDS = 30 * 24 * 60 * 60
+
 
 def scan(table):
     last_key = None
@@ -14,6 +16,24 @@ def scan(table):
         last_key = response.get("LastEvaluatedKey")
         if not last_key:
             return
+
+
+def active_trusts(state, items, now):
+    trusted = {}
+    for item in items:
+        if not item["id"].startswith("trust#"):
+            continue
+        if "expires" not in item:
+            item = state.update_item(
+                Key={"id": item["id"]},
+                UpdateExpression="SET expires = if_not_exists(expires, :expires)",
+                ConditionExpression="attribute_exists(id)",
+                ExpressionAttributeValues={":expires": now + TRUST_SECONDS},
+                ReturnValues="ALL_NEW",
+            )["Attributes"]
+        if int(item["expires"]) > now:
+            trusted[item["id"][6:]] = int(item["expires"])
+    return trusted
 
 
 def recommendations(table, now=None):
@@ -33,9 +53,14 @@ def recommendations(table, now=None):
                 continue
             seen.add(str(ip))
         for address in seen:
-            summary = result.setdefault(address, {"count": 0, "last_expires": 0})
+            recorded = int(item.get(
+                "recorded_at_ns",
+                int(item.get("recorded_at", int(item["expires"]) - 30 * 24 * 60 * 60)) * 1_000_000_000,
+            ))
+            summary = result.setdefault(address, {"count": 0, "last_expires": 0, "last_seen": 0})
             summary["count"] += 1
             summary["last_expires"] = max(summary["last_expires"], int(item["expires"]))
+            summary["last_seen"] = max(summary["last_seen"], recorded)
     return result
 
 
@@ -63,91 +88,98 @@ def set_blocked(client, pool_id, risk, blocked):
     client.set_risk_configuration(**request)
 
 
-def block(client, pool_id, state, evidence, address):
+def unblock(client, pool_id, state, evidence, address):
     cidr = host_range(address)
-    address = cidr.split("/")[0]
-    if address not in recommendations(evidence):
-        raise ValueError("No current unverified signup evidence for this address")
-    risk = read_risk(client, pool_id)
-    exceptions = risk.get("RiskExceptionConfiguration") or {}
-    blocked = exceptions.get("BlockedIPRangeList") or []
-    ip = ipaddress.ip_address(address)
-    for existing in blocked:
-        if ip in ipaddress.ip_network(existing, strict=False):
-            raise ValueError("This address is already blocked")
-    for existing in exceptions.get("SkippedIPRangeList") or []:
-        if ip in ipaddress.ip_network(existing, strict=False):
-            raise ValueError("This address is covered by an allow exception")
-    if len(blocked) >= 200:
-        raise ValueError("Cognito's 200-range block list is full")
-    state.put_item(
-        Item={"id": f"block#{cidr}", "status": "pending"},
-        ConditionExpression="attribute_not_exists(id)",
-    )
-    set_blocked(client, pool_id, risk, [*blocked, cidr])
-    state.update_item(
-        Key={"id": f"block#{cidr}"},
-        UpdateExpression="SET #status = :active",
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":active": "active"},
-    )
-
-
-def unblock(client, pool_id, state, address):
-    cidr = host_range(address)
-    key = {"id": f"block#{cidr}"}
-    item = state.get_item(Key=key, ConsistentRead=True).get("Item")
-    if not item:
-        raise ValueError("This address is not managed by the dashboard")
-    state.update_item(
-        Key=key,
-        UpdateExpression="SET #status = :removing",
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":removing": "removing"},
-    )
     risk = read_risk(client, pool_id)
     blocked = (risk.get("RiskExceptionConfiguration") or {}).get("BlockedIPRangeList") or []
-    if cidr in blocked:
-        set_blocked(client, pool_id, risk, [item for item in blocked if item != cidr])
+    if cidr not in blocked:
+        raise ValueError("This address is not blocked as an individual IP")
+    current = recommendations(evidence)
+    summary = current.get(cidr.split("/")[0])
+    state.put_item(Item={
+        "id": f"block#{cidr}", "status": "suppressed",
+        "last_seen": summary["last_seen"] if summary else 0,
+        "expires": summary["last_expires"] if summary else int(time.time()) + 30 * 24 * 60 * 60,
+    })
+    reconcile(client, pool_id, state, evidence)
+
+
+def trust(client, pool_id, state, evidence, address):
+    cidr = host_range(address)
+    item = state.get_item(Key={"id": f"block#{cidr}"}, ConsistentRead=True).get("Item")
+    if not item or item.get("status") not in ("active", "pending"):
+        raise ValueError("Only dashboard-managed blocks can be trusted")
+    state.put_item(Item={"id": f"trust#{cidr}", "expires": int(time.time()) + TRUST_SECONDS})
+    reconcile(client, pool_id, state, evidence)
+
+
+def untrust(client, pool_id, state, evidence, address):
+    cidr = host_range(address)
+    key = {"id": f"trust#{cidr}"}
+    if not state.get_item(Key=key, ConsistentRead=True).get("Item"):
+        raise ValueError("This address is not trusted")
     state.delete_item(Key=key)
+    reconcile(client, pool_id, state, evidence)
 
 
 def reconcile(client, pool_id, state, evidence):
     current = recommendations(evidence)
     risk = read_risk(client, pool_id)
-    blocked = (risk.get("RiskExceptionConfiguration") or {}).get("BlockedIPRangeList") or []
-    managed = [item for item in scan(state) if item["id"].startswith("block#")]
-    remove = []
-    restore = []
-    for item in managed:
-        cidr = item["id"][len("block#"):]
-        address = cidr.split("/")[0]
-        if cidr not in blocked:
-            if item.get("status") == "active" and address in current:
-                restore.append(cidr)
-            else:
-                state.delete_item(Key={"id": item["id"]})
-        elif item.get("status") == "removing" or address not in current:
-            remove.append(item["id"])
-        elif item.get("status") == "pending":
-            state.update_item(
-                Key={"id": item["id"]},
-                UpdateExpression="SET #status = :active",
-                ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={":active": "active"},
-            )
-    removed = {key[len("block#"):] for key in remove}
-    updated = [cidr for cidr in blocked if cidr not in removed]
-    allowed = (risk.get("RiskExceptionConfiguration") or {}).get("SkippedIPRangeList") or []
-    for cidr in restore:
-        address = ipaddress.ip_network(cidr).network_address
-        if any(address in ipaddress.ip_network(item, strict=False) for item in allowed):
-            raise ValueError(f"Cannot restore {cidr}: covered by an allow exception")
-        if len(updated) >= 200:
-            raise ValueError("Cannot restore managed blocks: Cognito's 200-range list is full")
-        updated.append(cidr)
-    if remove or restore:
+    exceptions = risk.get("RiskExceptionConfiguration") or {}
+    blocked = exceptions.get("BlockedIPRangeList") or []
+    allowed = [ipaddress.ip_network(item, strict=False) for item in exceptions.get("SkippedIPRangeList") or []]
+    items = list(scan(state))
+    records = {item["id"][6:]: item for item in items if item["id"].startswith("block#")}
+    trusted = active_trusts(state, items, int(time.time()))
+    suppressed = {}
+    for cidr, item in records.items():
+        if item.get("status") == "removing":
+            summary = current.get(cidr.split("/")[0])
+            item = {
+                "id": item["id"], "status": "suppressed",
+                "last_seen": summary["last_seen"] if summary else 0,
+                "expires": summary["last_expires"] if summary else int(time.time()) + 30 * 24 * 60 * 60,
+            }
+            state.put_item(Item=item)
+            records[cidr] = item
+        if item.get("status") == "suppressed":
+            summary = current.get(cidr.split("/")[0])
+            if not summary or summary["last_seen"] <= int(item["last_seen"]):
+                suppressed[cidr] = ipaddress.ip_network(cidr).network_address
+
+    candidates = []
+    for address, item in sorted(current.items(), key=lambda pair: (-pair[1]["last_seen"], pair[0])):
+        cidr = host_range(address)
+        ip = ipaddress.ip_address(address)
+        if cidr not in trusted and cidr not in suppressed and not any(ip in network for network in allowed):
+            candidates.append(cidr)
+    selected = candidates[:200]
+    external = [
+        cidr for cidr in blocked
+        if cidr not in records and cidr not in selected
+        and not any(address in ipaddress.ip_network(cidr, strict=False) for address in suppressed.values())
+    ]
+    updated = selected + external[:200 - len(selected)]
+
+    new_blocks = set(selected) - set(blocked)
+    for cidr in selected:
+        if cidr not in records or records[cidr].get("status") != "active":
+            state.put_item(Item={"id": f"block#{cidr}", "status": "pending"})
+    if set(updated) != set(blocked):
         set_blocked(client, pool_id, risk, updated)
-        for key in remove:
-            state.delete_item(Key={"id": key})
-    return len(remove)
+    for cidr in selected:
+        if cidr in new_blocks:
+            state.update_item(
+                Key={"id": f"block#{cidr}"}, UpdateExpression="SET #status = :active, blocked_at = :now",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={":active": "active", ":now": int(time.time())},
+            )
+        elif cidr not in records or records[cidr].get("status") != "active":
+            state.update_item(
+                Key={"id": f"block#{cidr}"}, UpdateExpression="SET #status = :active",
+                ExpressionAttributeNames={"#status": "status"}, ExpressionAttributeValues={":active": "active"},
+            )
+    for cidr, item in records.items():
+        if cidr not in selected and item.get("status") != "suppressed":
+            state.delete_item(Key={"id": item["id"]})
+    return len(set(blocked) - set(updated))

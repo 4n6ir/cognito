@@ -145,13 +145,14 @@ restrict access to a pre-approved audience. Secret replication is asynchronous;
 test regional reads and failover. Changing Cognito client credentials outside
 CDK does not automatically update this stored secret.
 
-## Identity administration
+## Manage IAM
 
 `CognitoDashboardStack` runs a single 256 MB Python Lambda in `us-east-2`
 with the default 512 MB `/tmp` and a 29-second timeout. Its function URL
-uses `AWS_IAM`; it initially grants no CloudFront distribution access. The
-stack outputs `FunctionUrl` and `FunctionArn`. The URL is not publicly
-invokable without an authorized IAM signature.
+uses `AWS_IAM`. The stack grants CloudFront access only for distribution
+`E191QX8KEQOEJJ` in the Domains account identified by `/account/domains` in
+`us-east-2`, and outputs `FunctionUrl` and `FunctionArn`. The URL is not
+publicly invokable without an authorized IAM signature.
 
 The dashboard uses the Identity confidential client and requires current
 `Identity` group membership. Assign the first administrator in the primary
@@ -173,52 +174,51 @@ aws cognito-idp admin-add-user-to-group --profile cognito --region us-east-1 \
   --user-pool-id "$USER_POOL_ID" --username "$USERNAME" --group-name Identity
 ```
 
-The dashboard lists confirmed users with verified email and can add or remove
-them from CDK-defined groups. It shows recent successful sign-ins from the
+The dashboard has Blocked, Groups, Health, Logins, and Users views.
+Groups lists users in a selected CDK-defined group and can add or remove
+confirmed users with verified email. Users lists those eligible users.
+Logins presents recent successful sign-ins by Region from the
 first 60 events returned per Region, including available IP and device
 information. SES views show account health, the latest available hourly
 reputation samples and a sample of at most
-1,000 feedback records per Region; a `partial` flag indicates more records.
+1,000 feedback records per Region and indicate when more records exist.
 Missing information is not equivalent to healthy status.
 
-Signup IPs are ranked by the number of distinct unconfirmed accounts in the
-30-day evidence table. Three or more accounts is a review recommendation,
-not proof of malicious activity. Administrators may block an observed public IP
-or unblock a dashboard-managed block. Existing external blocks count toward
-the 200-range limit and are preserved; allow exceptions and other threat
-protection settings are also preserved. An hourly reconciliation removes
-dashboard-managed blocks after their last supporting evidence expires, and
-restores managed blocks unexpectedly removed while evidence remains. Manage
-these blocks through the dashboard rather than changing them concurrently
-with the console, CLI, or CDK: Cognito has no conditional update for its risk
-configuration, and concurrent updates can overwrite one another. The
-reconciliation requires `us-east-2` and the primary pool to be available.
+After cleanup, the dashboard automatically blocks up to the 200 most recently
+collected distinct public signup IPs with unexpired 30-day evidence, excluding
+allow exceptions, trusted IPs, and previously manually unblocked IPs.
+An unconfirmed signup is not proof of malicious activity; blocking shared IPs
+can affect legitimate users. Newer evidence can cause a previously manually
+unblocked IP to be blocked again. External blocks are retained only while
+capacity remains; newer signup IPs take priority.
+The Blocked view shows the block time (when recorded) and evidence
+expiry. The Trust button excludes a dashboard-managed IP from automatic
+blocking for 30 days, or until trust is removed. Existing trust entries without
+an expiry receive a 30-day expiry when first read after this update. Trust does
+not create a Cognito allow exception or override external blocks or other
+threat protections. After trust expires, remaining signup evidence can cause
+the IP to be blocked again at the next reconciliation.
+Allow exceptions and other threat protection settings are preserved. Cleanup
+publishes a reconciliation event, and hourly reconciliation also removes
+managed blocks whose evidence has expired. Manage blocks through the dashboard
+rather than changing them concurrently with the console, CLI, or CDK: Cognito
+has no conditional update for its risk configuration, and concurrent updates can
+overwrite one another. Reconciliation requires `us-east-2` and the primary
+pool to be available.
 The dashboard state table is retained on stack deletion; remove managed
 blocks before deleting the stack or its reconciliation schedule.
 
-After manually creating the CloudFront distribution in the Domains account,
-configure its Lambda URL origin with OAC **always sign**, disable caching
+Configure the CloudFront distribution in the Domains account with the Lambda
+URL origin and OAC **always sign**, disable caching
 including errors, forward cookies, query strings, `Origin`, and
 `x-amz-content-sha256`, and allow POST. The dashboard computes the required
-SHA-256 payload hash in the browser. Restrict both Lambda permissions to the
-exact distribution ARN; OAC authenticates CloudFront to Lambda, not the
-viewer. For example, using the stack's `FunctionArn` output and the
-distribution ARN:
-
-```sh
-aws lambda add-permission --profile cognito --region us-east-2 \
-  --function-name "$FUNCTION_ARN" --statement-id CloudFrontUrl \
-  --action lambda:InvokeFunctionUrl --principal cloudfront.amazonaws.com \
-  --function-url-auth-type AWS_IAM --source-arn "$DISTRIBUTION_ARN"
-aws lambda add-permission --profile cognito --region us-east-2 \
-  --function-name "$FUNCTION_ARN" --statement-id CloudFrontInvoke \
-  --action lambda:InvokeFunction --principal cloudfront.amazonaws.com \
-  --invoked-via-function-url --source-arn "$DISTRIBUTION_ARN"
-```
+SHA-256 payload hash in the browser. CDK manages both Lambda permissions,
+scoped to the exact distribution ARN; OAC authenticates CloudFront to Lambda,
+not the viewer.
 
 Create `iam.4n6ir.com` and the distribution certificate in the Domains
 account. Test unauthorized direct URL access, non-Identity users, session
-expiry, origin checks, group changes, block/unblock and automatic expiry,
+expiry, origin checks, group changes, trust and automatic IP expiry,
 both regional SES paths, and primary outage behavior before use. CloudFront
 can host a WAF, but this stack does not create one. Review CloudWatch errors
 and SES dead-letter queue depth; no alarms are configured for them.
@@ -278,7 +278,8 @@ The role trusts all refs in this repository using GitHub's
 immutable owner and repository IDs; protect `main` and restrict the role's
 trust and permissions as appropriate.
 
-The workflow deploys the primary pool and replica registration first, waits up
+The workflow runs the Python and dashboard JavaScript tests, then deploys the
+primary pool and replica registration first, waits up
 to ten minutes for shared threat-protection settings to match, then deploys
 the regional configuration and clients. The runner needs access to AWS,
 GitHub, npm, and PyPI. Like Distillery, it uses the AWS-managed Ubuntu standard
@@ -331,7 +332,12 @@ Check `ProductionAccessEnabled` and `SendingEnabled`. CloudFormation stack
 completion alone does not establish SES verification or production access.
 
 Cognito sends codes from `no-reply@auth.4n6ir.com` with replies to
-`hello@4n6ir.com`; the stacks do not create an inbox. Each regional SES
+`hello@4n6ir.com`; the stacks do not create an inbox. The verification and
+blocked sign-in emails match the dashboard branding and remain readable when
+images are blocked. Deploying a change to the risk settings, including the
+blocked sign-in email, can clear the Cognito IP block list until the next
+dashboard reconciliation.
+Each regional SES
 configuration publishes bounce, complaint, rejection, and delivery-delay
 events to EventBridge, then an encrypted SQS queue and Lambda store feedback
 in the regional `cognito-ses-feedback` DynamoDB table. Records expire after
@@ -506,13 +512,14 @@ registrations before creation, but is not a guarantee against bot costs.
 
 ## Unconfirmed registration cleanup
 
-An EventBridge rule in `us-east-1` invokes the cleanup Lambda every day at
-**23:00 UTC** (`cron(0 23 * * ? *)`). It paginates `ListUsers` with the
-`UNCONFIRMED` status filter, then disables those registrations, records their
-available signup events, and deletes them in the primary pool. There is no age
-grace period: even a registration started
-just before the run can be removed. The read replica in `us-west-2` has no
-cleanup schedule; primary deletions replicate there.
+An EventBridge rule in `us-east-1` invokes the cleanup Lambda at the start of
+every hour UTC (`cron(0 * * * ? *)`). It paginates `ListUsers` with the
+`UNCONFIRMED` status filter, then disables registrations at least one hour old,
+records their available signup events, and deletes them in the primary pool.
+Depending on timing, an eligible registration is normally removed between one
+and two hours after creation. Registrations without a valid creation timestamp
+are skipped and logged. The read replica in `us-west-2` has no cleanup schedule;
+primary deletions replicate there.
 
 The job deliberately does not call `AdminGetUser`, which counts a queried user
 toward MAUs. `ListUsers` is eventually consistent, so a recently confirmed user

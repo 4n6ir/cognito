@@ -33,6 +33,7 @@ jobs:
           .venv/bin/python -m pip install -r requirements.txt
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
       - run: .venv/bin/python -m unittest discover -s tests
+      - run: node --test tests/test_dashboard_views.js
       - name: Deploy primary and replica registration
         run: >-
           cdk deploy --require-approval never

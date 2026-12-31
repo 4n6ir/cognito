@@ -16,6 +16,7 @@ from aws_cdk import (
     aws_lambda as lambda_,
     aws_logs as logs,
     aws_secretsmanager as secrets,
+    aws_ssm as ssm,
 )
 from constructs import Construct
 
@@ -89,7 +90,8 @@ class CognitoDashboardStack(Stack):
                 resource_name=user_pool.ref, arn_format=ArnFormat.SLASH_RESOURCE_NAME,
             )
             function.add_to_role_policy(iam.PolicyStatement(
-                actions=["cognito-idp:ListUsers", "cognito-idp:AdminGetUser", "cognito-idp:AdminListGroupsForUser",
+                actions=["cognito-idp:ListUsers", "cognito-idp:ListUsersInGroup",
+                         "cognito-idp:AdminGetUser", "cognito-idp:AdminListGroupsForUser",
                          "cognito-idp:AdminListUserAuthEvents", "cognito-idp:DescribeRiskConfiguration"],
                 resources=[pool_arn],
             ))
@@ -143,11 +145,39 @@ class CognitoDashboardStack(Stack):
             )],
         ))
         url = lambda_.CfnUrl(self, "Url", target_function_arn=function.function_arn, auth_type="AWS_IAM")
+        domains_account = ssm.StringParameter.value_for_string_parameter(self, "/account/domains")
+        distribution_arn = self.format_arn(
+            service="cloudfront", region="", account=domains_account,
+            resource="distribution", resource_name="E191QX8KEQOEJJ",
+            arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+        )
+        lambda_.CfnPermission(
+            self, "CloudFrontUrlPermission",
+            action="lambda:InvokeFunctionUrl", function_name=function.function_arn,
+            principal="cloudfront.amazonaws.com", source_arn=distribution_arn,
+            function_url_auth_type="AWS_IAM",
+        )
+        lambda_.CfnPermission(
+            self, "CloudFrontInvokePermission",
+            action="lambda:InvokeFunction", function_name=function.function_arn,
+            principal="cloudfront.amazonaws.com", source_arn=distribution_arn,
+            invoked_via_function_url=True,
+        )
         CfnOutput(self, "FunctionUrl", value=url.attr_function_url)
         CfnOutput(self, "FunctionArn", value=function.function_arn)
         events.Rule(
             self, "ReconcileIpBlocks",
             schedule=events.Schedule.rate(Duration.hours(1)),
+            targets=[targets.LambdaFunction(
+                function, event=events.RuleTargetInput.from_object({"action": "reconcile"}),
+            )],
+        )
+        events.Rule(
+            self, "ReconcileAfterCleanup",
+            event_pattern=events.EventPattern(
+                source=["cognito.unconfirmed-cleanup"],
+                detail_type=["Unconfirmed cleanup completed"],
+            ),
             targets=[targets.LambdaFunction(
                 function, event=events.RuleTargetInput.from_object({"action": "reconcile"}),
             )],
