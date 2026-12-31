@@ -35,6 +35,7 @@ def handler(event, context):
             raise ValueError(f"Unexpected SES event type: {event_type}")
         timestamp = datetime.fromisoformat(message["time"].replace("Z", "+00:00"))
         table.put_item(Item={
+            "collection": "all",
             "event_id": message["id"],
             "event_type": event_type,
             "subtype": subtype,

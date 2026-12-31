@@ -57,11 +57,12 @@ class DashboardTest(unittest.TestCase):
             def handle_starttag(self, tag, attrs):
                 self.elements.append((tag, dict(attrs)))
 
-        with patch.object(self.module, "authenticate", return_value="admin"):
+        with patch.object(self.module, "authenticate", return_value={"sub": "admin", "email": "a<b@example.com"}):
             result = self.module.handler(event("/"), None)
         document = Elements()
         document.feed(result["body"])
         self.assertIn("<h1>Manage IAM</h1>", result["body"])
+        self.assertIn("a&lt;b@example.com", result["body"])
         ids = [attrs["id"] for _, attrs in document.elements if "id" in attrs]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue({
@@ -74,6 +75,13 @@ class DashboardTest(unittest.TestCase):
             "src": "https://cdn.4n6ir.com/uglygreen.png", "alt": "4n6ir logo",
         }), document.elements)
         self.assertIn("img-src https://cdn.4n6ir.com", result["headers"]["content-security-policy"])
+
+    def test_copyright_uses_2027_then_advances_with_the_year(self):
+        with patch.object(self.module, "datetime") as clock:
+            clock.now.return_value.year = 2026
+            self.assertIn("&copy; 2027 4n6ir.com", self.module.page())
+            clock.now.return_value.year = 2028
+            self.assertIn("&copy; 2028 4n6ir.com", self.module.page())
 
     def test_dashboard_views_have_matching_controls_and_initial_visibility(self):
         class Elements(HTMLParser):
@@ -153,7 +161,7 @@ class DashboardTest(unittest.TestCase):
                 self.module.authenticate(request)
         with patch.object(self.module, "user_info", return_value={"sub": "sub"}), \
              patch.object(self.module, "group_names", return_value=["Identity"]):
-            self.assertEqual(self.module.authenticate(request), "sub")
+            self.assertEqual(self.module.authenticate(request), {"sub": "sub"})
         with patch.object(self.module, "user_info", return_value={"sub": "different"}), \
              patch.object(self.module, "group_names", return_value=["Identity"]):
             with self.assertRaises(self.module.AuthError):
@@ -217,14 +225,14 @@ class DashboardTest(unittest.TestCase):
 
     def test_rejects_cross_origin_post_before_group_change(self):
         request = event("/api/group", "POST", {"username": "user"}, origin="https://evil.example")
-        with patch.object(self.module, "authenticate", return_value="admin"):
+        with patch.object(self.module, "authenticate", return_value={"sub": "admin"}):
             result = self.module.handler(request, None)
         self.assertEqual(result["statusCode"], 400)
         self.primary.admin_add_user_to_group.assert_not_called()
 
     def test_unblock_passes_evidence_to_ip_controls(self):
         request = event("/api/unblock", "POST", {"ip": "8.8.8.8"})
-        with patch.object(self.module, "authenticate", return_value="admin"), \
+        with patch.object(self.module, "authenticate", return_value={"sub": "admin"}), \
              patch.object(self.module.ip_controls, "unblock") as unblock:
             response = self.module.handler(request, None)
         self.assertEqual(response["statusCode"], 200)
@@ -235,7 +243,7 @@ class DashboardTest(unittest.TestCase):
     def test_trust_actions_require_origin_and_use_authenticated_actor(self):
         for path, action in (("/api/trust", "trust"), ("/api/untrust", "untrust")):
             request = event(path, "POST", {"ip": "8.8.8.8"})
-            with patch.object(self.module, "authenticate", return_value="admin"), \
+            with patch.object(self.module, "authenticate", return_value={"sub": "admin"}), \
                  patch.object(self.module.ip_controls, action) as change:
                 self.assertEqual(self.module.handler(request, None)["statusCode"], 200)
                 change.assert_called_once_with(
@@ -252,7 +260,7 @@ class DashboardTest(unittest.TestCase):
             {"id": "trust#8.8.4.4/32", "expires": 1},
         ]
         counts = {"8.8.8.8": {"count": 2, "last_expires": 5000}}
-        with patch.object(self.module.ip_controls, "scan", return_value=iter(records)), \
+        with patch.object(self.module.ip_controls, "query", return_value=iter(records)), \
              patch.object(self.module.ip_controls, "recommendations", return_value=counts), \
              patch.object(self.module, "cognito_read", return_value={"RiskConfiguration": {
                  "RiskExceptionConfiguration": {"BlockedIPRangeList": ["8.8.8.8/32", "9.9.9.0/24"]},
@@ -325,7 +333,7 @@ class DashboardTest(unittest.TestCase):
             ]},
             {"Username": "two", "UserStatus": "UNCONFIRMED"},
         ], "NextToken": "more"}
-        with patch.object(self.module, "authenticate", return_value="admin"), \
+        with patch.object(self.module, "authenticate", return_value={"sub": "admin"}), \
              patch.object(self.module, "cognito_read", return_value=page) as read:
             response = self.module.handler(request, None)
         self.assertEqual(response["statusCode"], 200)
@@ -339,7 +347,7 @@ class DashboardTest(unittest.TestCase):
         read.assert_called_once_with("list_users_in_group", GroupName="Beta", Limit=60, NextToken="next+token")
 
     def test_group_member_listing_rejects_invalid_queries(self):
-        with patch.object(self.module, "authenticate", return_value="admin"), \
+        with patch.object(self.module, "authenticate", return_value={"sub": "admin"}), \
              patch.object(self.module, "cognito_read") as read:
             for query in ("", "group=unknown", "group=Beta&group=Agent", "group=Beta&token=a&token=b"):
                 request = event("/api/group-members")
@@ -349,7 +357,7 @@ class DashboardTest(unittest.TestCase):
 
     def test_feedback_reports_each_regions_health_and_sample_status(self):
         table = Mock()
-        table.scan.return_value = {"Items": [{
+        table.query.return_value = {"Items": [{
             "expires": 9999999999, "event_type": "Bounce", "occurred_at": "2026-01-01",
         }], "LastEvaluatedKey": {"event_id": "next"}}
         ses = Mock()
@@ -364,6 +372,14 @@ class DashboardTest(unittest.TestCase):
         with patch.object(self.module, "boto3", boto3), \
              patch.dict(os.environ, {"FEEDBACK_TABLE": "feedback"}):
             result = self.module.feedback()
+        self.assertEqual(table.query.call_count, 2)
+        self.assertEqual(table.query.call_args.kwargs, {
+            "ConsistentRead": True,
+            "Limit": 1000,
+            "KeyConditionExpression": "#collection = :collection",
+            "ExpressionAttributeNames": {"#collection": "collection"},
+            "ExpressionAttributeValues": {":collection": "all"},
+        })
         for region in ("us-east-1", "us-west-2"):
             self.assertEqual(result[region]["feedback"]["sample_counts"], {"Bounce": 1})
             self.assertTrue(result[region]["feedback"]["partial"])

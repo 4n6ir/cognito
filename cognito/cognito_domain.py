@@ -38,15 +38,16 @@ def _create_ses_identity(scope: Stack) -> tuple[_ses.CfnEmailIdentity, str]:
             ),
         ),
     )
-    table = _dynamodb.Table(
-        scope, "SesFeedback",
-        table_name="cognito-ses-feedback",
-        partition_key=_dynamodb.Attribute(name="event_id", type=_dynamodb.AttributeType.STRING),
+    query_table = _dynamodb.Table(
+        scope, "SesFeedbackQuery",
+        table_name="cognito-ses-feedback-query",
+        partition_key=_dynamodb.Attribute(name="collection", type=_dynamodb.AttributeType.STRING),
+        sort_key=_dynamodb.Attribute(name="event_id", type=_dynamodb.AttributeType.STRING),
         billing_mode=_dynamodb.BillingMode.PAY_PER_REQUEST,
         time_to_live_attribute="expires",
         removal_policy=RemovalPolicy.RETAIN,
     )
-    CfnOutput(scope, "SesFeedbackTable", value=table.table_name)
+    CfnOutput(scope, "SesFeedbackTable", value=query_table.table_name)
     dead_letter_queue = _sqs.Queue(
         scope, "SesFeedbackDeadLetterQueue",
         retention_period=Duration.days(14),
@@ -69,14 +70,14 @@ def _create_ses_identity(scope: Stack) -> tuple[_ses.CfnEmailIdentity, str]:
         code=_lambda.Code.from_asset(
             str(Path(__file__).resolve().parent.parent / "lambda_code" / "ses_feedback")
         ),
-        environment={"FEEDBACK_TABLE": table.table_name},
+        environment={"FEEDBACK_TABLE": query_table.table_name},
         log_group=_logs.LogGroup(
             scope, "SesFeedbackLogs",
-            retention=_logs.RetentionDays.ONE_MONTH,
+            retention=_logs.RetentionDays.THIRTEEN_MONTHS,
             removal_policy=RemovalPolicy.RETAIN,
         ),
     )
-    table.grant_write_data(worker)
+    query_table.grant_write_data(worker)
     worker.add_event_source(_event_sources.SqsEventSource(queue, batch_size=1))
     rule = _events.Rule(
         scope, "SesFeedbackRule",

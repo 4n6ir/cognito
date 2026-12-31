@@ -595,6 +595,123 @@ class CognitoIdpStack(Stack):
                     ),
                 )
             )
+        waf_rules.append(
+            _wafv2.CfnWebACL.RuleProperty(
+                name="AnonymousIpList",
+                priority=3,
+                override_action=_wafv2.CfnWebACL.OverrideActionProperty(count={}),
+                statement=_wafv2.CfnWebACL.StatementProperty(
+                    managed_rule_group_statement=_wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                        name="AWSManagedRulesAnonymousIpList",
+                        vendor_name="AWS",
+                        rule_action_overrides=[
+                            {"name": name, "actionToUse": {"count": {}}}
+                            for name in ("AnonymousIPList", "HostingProviderIPList")
+                        ],
+                    )
+                ),
+                visibility_config=_wafv2.CfnWebACL.VisibilityConfigProperty(
+                    cloud_watch_metrics_enabled=True,
+                    sampled_requests_enabled=False,
+                    metric_name="AnonymousIpList",
+                ),
+            )
+        )
+        # Managed Login makes these calls from its own SDK client during TOTP setup.
+        not_totp_setup = [
+            _wafv2.CfnWebACL.StatementProperty(
+                not_statement=_wafv2.CfnWebACL.NotStatementProperty(
+                    statement=_wafv2.CfnWebACL.StatementProperty(
+                        byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                            field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(
+                                single_header={"Name": "x-amzn-cognito-operation-name"}
+                            ),
+                            positional_constraint="EXACTLY",
+                            search_string=operation,
+                            text_transformations=[{"priority": 0, "type": "NONE"}],
+                        )
+                    )
+                )
+            )
+            for operation in ("AssociateSoftwareToken", "VerifySoftwareToken")
+        ]
+        waf_rules.append(
+            _wafv2.CfnWebACL.RuleProperty(
+                name="BotControl",
+                priority=4,
+                override_action=_wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                statement=_wafv2.CfnWebACL.StatementProperty(
+                    managed_rule_group_statement=_wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                        name="AWSManagedRulesBotControlRuleSet",
+                        vendor_name="AWS",
+                        managed_rule_group_configs=[
+                            {"awsManagedRulesBotControlRuleSet": {"inspectionLevel": "COMMON"}}
+                        ],
+                        rule_action_overrides=[
+                            {"name": "SignalNonBrowserUserAgent", "actionToUse": {"count": {}}}
+                        ],
+                        scope_down_statement=_wafv2.CfnWebACL.StatementProperty(
+                            and_statement=_wafv2.CfnWebACL.AndStatementProperty(
+                                statements=not_totp_setup
+                            )
+                        ),
+                    )
+                ),
+                visibility_config=_wafv2.CfnWebACL.VisibilityConfigProperty(
+                    cloud_watch_metrics_enabled=True,
+                    sampled_requests_enabled=False,
+                    metric_name="BotControl",
+                ),
+            )
+        )
+        captcha_statements = [
+            _wafv2.CfnWebACL.StatementProperty(
+                or_statement=_wafv2.CfnWebACL.OrStatementProperty(
+                    # Browser paths only; the trailing API operation matcher is dropped.
+                    statements=_registration_requests(("/login", "/signup"), "SignUp")[:-1]
+                )
+            ),
+            _wafv2.CfnWebACL.StatementProperty(
+                byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                    field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(single_header={"Name": "host"}),
+                    positional_constraint="EXACTLY",
+                    search_string=AUTH_DOMAIN,
+                    text_transformations=[{"priority": 0, "type": "LOWERCASE"}],
+                )
+            ),
+            _wafv2.CfnWebACL.StatementProperty(
+                byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                    field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(method={}),
+                    positional_constraint="EXACTLY",
+                    search_string="GET",
+                    text_transformations=[{"priority": 0, "type": "NONE"}],
+                )
+            ),
+            _wafv2.CfnWebACL.StatementProperty(
+                byte_match_statement=_wafv2.CfnWebACL.ByteMatchStatementProperty(
+                    field_to_match=_wafv2.CfnWebACL.FieldToMatchProperty(single_header={"Name": "accept"}),
+                    positional_constraint="CONTAINS",
+                    search_string="text/html",
+                    text_transformations=[{"priority": 0, "type": "LOWERCASE"}],
+                )
+            ),
+            *not_totp_setup,
+        ]
+        waf_rules.append(
+            _wafv2.CfnWebACL.RuleProperty(
+                name="LoginSignupCaptcha",
+                priority=5,
+                action=_wafv2.CfnWebACL.RuleActionProperty(captcha={}),
+                statement=_wafv2.CfnWebACL.StatementProperty(
+                    and_statement=_wafv2.CfnWebACL.AndStatementProperty(statements=captcha_statements)
+                ),
+                visibility_config=_wafv2.CfnWebACL.VisibilityConfigProperty(
+                    cloud_watch_metrics_enabled=True,
+                    sampled_requests_enabled=False,
+                    metric_name="LoginSignupCaptcha",
+                ),
+            )
+        )
         registration_waf = _wafv2.CfnWebACL(
             self,
             "RegistrationWebAcl",
@@ -617,7 +734,7 @@ class CognitoIdpStack(Stack):
             self,
             "RegistrationWafLogs",
             log_group_name=f"aws-waf-logs-{self.stack_name}-registration",
-            retention=_logs.RetentionDays.ONE_MONTH,
+            retention=LOG_RETENTION,
             removal_policy=RemovalPolicy.RETAIN,
         )
         _wafv2.CfnLoggingConfiguration(
@@ -632,7 +749,7 @@ class CognitoIdpStack(Stack):
                     "Requirement": "MEETS_ANY",
                     "Conditions": [
                         {"ActionCondition": {"Action": action}}
-                        for action in ("BLOCK", "COUNT")
+                        for action in ("BLOCK", "COUNT", "CAPTCHA")
                     ],
                 }],
             },
@@ -665,22 +782,20 @@ class CognitoIdpStack(Stack):
         cleanup_logs = _logs.LogGroup(
             self,
             "UnconfirmedUserCleanupLogs",
-            retention=_logs.RetentionDays.ONE_MONTH,
+            retention=LOG_RETENTION,
             removal_policy=RemovalPolicy.RETAIN,
         )
-        threat_table = _dynamodb.Table(
-            self,
-            "UnconfirmedSignupEvidence",
-            table_name="cognito-unconfirmed-signup-evidence",
-            partition_key=_dynamodb.Attribute(
-                name="account_id", type=_dynamodb.AttributeType.STRING
-            ),
+        query_threat_table = _dynamodb.Table(
+            self, "UnconfirmedSignupEvidenceQuery",
+            table_name="cognito-unconfirmed-signup-evidence-query",
+            partition_key=_dynamodb.Attribute(name="collection", type=_dynamodb.AttributeType.STRING),
+            sort_key=_dynamodb.Attribute(name="account_id", type=_dynamodb.AttributeType.STRING),
             billing_mode=_dynamodb.BillingMode.PAY_PER_REQUEST,
             time_to_live_attribute="expires",
             removal_policy=RemovalPolicy.RETAIN,
         )
-        self.threat_table = threat_table
-        CfnOutput(self, "UnconfirmedSignupEvidenceTable", value=threat_table.table_name)
+        self.threat_table = query_threat_table
+        CfnOutput(self, "UnconfirmedSignupEvidenceTable", value=query_threat_table.table_name)
         cleanup = _lambda.Function(
             self,
             "UnconfirmedUserCleanup",
@@ -692,12 +807,12 @@ class CognitoIdpStack(Stack):
             retry_attempts=2,
             max_event_age=Duration.hours(2),
             log_group=cleanup_logs,
-            environment={"USER_POOL_ID": user_pool.ref, "THREAT_TABLE": threat_table.table_name},
+            environment={"USER_POOL_ID": user_pool.ref, "THREAT_TABLE": query_threat_table.table_name},
             code=_lambda.Code.from_asset(
                 str(Path(__file__).resolve().parent.parent / "lambda_code" / "unconfirmed_cleanup")
             ),
         )
-        threat_table.grant_write_data(cleanup)
+        query_threat_table.grant_write_data(cleanup)
         cleanup.add_to_role_policy(_iam.PolicyStatement(
             actions=["events:PutEvents"],
             resources=[self.format_arn(

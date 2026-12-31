@@ -175,7 +175,7 @@ def login():
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     state.put_item(Item={
-        "id": key("flow", flow), "verifier": verifier, "expires": int(time.time()) + 600,
+        "collection": "all", "id": key("flow", flow), "verifier": verifier, "expires": int(time.time()) + 600,
     }, ConditionExpression="attribute_not_exists(id)")
     query = urlencode({
         "client_id": client_id, "response_type": "code", "scope": "openid email profile",
@@ -192,7 +192,7 @@ def callback(event):
     flow = cookies(event).get("__Host-flow", "")
     if len(state_values) != 1 or len(code_values) != 1 or not flow or not hmac.compare_digest(flow, state_values[0]):
         raise AuthError("Invalid login response")
-    item = state.delete_item(Key={"id": key("flow", flow)}, ReturnValues="ALL_OLD").get("Attributes")
+    item = state.delete_item(Key={"collection": "all", "id": key("flow", flow)}, ReturnValues="ALL_OLD").get("Attributes")
     if not item or int(item["expires"]) <= int(time.time()):
         raise AuthError("Login expired")
     tokens = oauth_token({
@@ -209,7 +209,7 @@ def callback(event):
         raise AuthError("Expired login")
     session = secrets.token_urlsafe(32)
     state.put_item(Item={
-        "id": key("session", session), "access": access, "username": username,
+        "collection": "all", "id": key("session", session), "access": access, "username": username,
         "expires": int(time.time()) + age,
     }, ConditionExpression="attribute_not_exists(id)")
     return response(302, location="/", cookies=[cookie("flow", "", 0), cookie("session", session, age)])
@@ -219,23 +219,23 @@ def authenticate(event):
     session = cookies(event).get("__Host-session", "")
     if not session:
         raise AuthError("Sign in required")
-    item = state.get_item(Key={"id": key("session", session)}, ConsistentRead=True).get("Item")
+    item = state.get_item(Key={"collection": "all", "id": key("session", session)}, ConsistentRead=True).get("Item")
     if not item or int(item["expires"]) <= int(time.time()):
         raise AuthError("Session expired")
     info = user_info(item["access"])
     if info.get("sub") != item["username"] or "Identity" not in group_names(item["username"]):
         raise AuthError("Session is no longer authorized")
-    return item["username"]
+    return info
 
 
 def overview():
     now = int(time.time())
     counts = ip_controls.recommendations(evidence, now)
-    records = list(ip_controls.scan(state))
+    records = list(ip_controls.query(state))
     managed = {item["id"][6:]: item for item in records if item["id"].startswith("block#")}
     trusted = [
         {"ip": cidr.split("/")[0], "expires": expires}
-        for cidr, expires in sorted(ip_controls.active_trusts(state, records, now).items())
+        for cidr, expires in sorted(ip_controls.active_trusts(records, now).items())
     ]
     risk = cognito_read("describe_risk_configuration")["RiskConfiguration"]
     blocked = (risk.get("RiskExceptionConfiguration") or {}).get("BlockedIPRangeList") or []
@@ -270,7 +270,12 @@ def feedback():
             table = boto3.resource("dynamodb", region_name=region, config=CONFIG).Table(
                 os.environ["FEEDBACK_TABLE"]
             )
-            page = table.scan(ConsistentRead=True, Limit=1000)
+            page = table.query(
+                ConsistentRead=True, Limit=1000,
+                KeyConditionExpression="#collection = :collection",
+                ExpressionAttributeNames={"#collection": "collection"},
+                ExpressionAttributeValues={":collection": "all"},
+            )
             items = [item for item in page["Items"] if int(item["expires"]) > now]
             counts = {}
             for item in items:
@@ -420,7 +425,7 @@ def post_data(event):
     return value
 
 
-def page():
+def page(email=""):
     group_options = "".join(
         f"<option{' selected' if group == 'Dashboard' else ''}>{html.escape(group)}</option>"
         for group in sorted(GROUPS)
@@ -433,7 +438,7 @@ def page():
 *{{box-sizing:border-box}}
 body{{margin:0;padding:50px;background:#fff;color:#727272;font:14px/1.5 "Noto Sans","Helvetica Neue",Helvetica,Arial,sans-serif}}
 .wrapper{{max-width:860px;min-height:calc(100vh - 100px);margin:auto;display:flex;flex-direction:column}}
-.topbar{{display:flex;justify-content:flex-end;align-items:center;min-height:32px;margin-bottom:20px}}
+.topbar{{display:flex;justify-content:flex-end;align-items:center;gap:12px;min-height:32px;margin-bottom:20px}}
 .layout{{display:grid;grid-template-columns:270px minmax(0,500px);justify-content:space-between;gap:40px}}
 .brand img{{display:block;width:270px;max-width:100%}}
 main{{min-width:0;padding-bottom:50px}}
@@ -475,7 +480,7 @@ th{{color:#393939}}td{{overflow-wrap:anywhere}}
 @media(max-width:480px){{body{{padding:15px}}.wrapper{{min-height:calc(100vh - 30px)}}.brand img{{margin:auto}}}}
 </style></head>
 <body><div class="wrapper">
-<div class="topbar"><button class="signout" id="logout" type="button">Sign out</button></div>
+<div class="topbar"><span>{html.escape(email)}</span><button class="signout" id="logout" type="button">Sign out</button></div>
 <div class="layout"><header class="brand"><img src="https://cdn.4n6ir.com/uglygreen.png" alt="4n6ir logo"></header>
 <main><h1>Manage IAM</h1><p>Changes apply to the primary user pool.</p>
 <nav class="views" aria-label="Manage IAM views">
@@ -515,7 +520,7 @@ the latest evidence. An unconfirmed signup is not proof of abuse; shared IPs can
 <div class="table-wrap"><table><thead><tr><th>Address</th><th>Blocked (UTC)</th><th>Expires (UTC)</th><th>Action</th></tr></thead>
 <tbody id="ips"></tbody></table></div></section>
 <noscript>JavaScript is required to use the dashboard and sign out.</noscript>
-</main></div><footer><p>&copy; {datetime.now(timezone.utc).year} 4n6ir.com</p></footer></div>
+</main></div><footer><p>&copy; {max(2027, datetime.now(timezone.utc).year)} 4n6ir.com</p></footer></div>
 <script src="/app.js" defer></script></body></html>"""
 
 
@@ -531,9 +536,10 @@ def handler(event, context):
             return login()
         if method == "GET" and path == "/callback":
             return callback(event)
-        actor = authenticate(event)
+        identity = authenticate(event)
+        actor = identity["sub"]
         if method == "GET" and path == "/":
-            return response(200, page())
+            return response(200, page(identity.get("email", "")))
         if method == "GET" and path == "/app.js":
             return response(
                 200, Path(__file__).with_name("app.js").read_text(),
@@ -551,7 +557,7 @@ def handler(event, context):
             data = post_data(event)
             if path == "/logout":
                 session = cookies(event)["__Host-session"]
-                state.delete_item(Key={"id": key("session", session)})
+                state.delete_item(Key={"collection": "all", "id": key("session", session)})
                 client_id, _ = credentials()
                 logout_url = f"{AUTH}/logout?" + urlencode({
                     "client_id": client_id, "logout_uri": f"{ORIGIN}/",

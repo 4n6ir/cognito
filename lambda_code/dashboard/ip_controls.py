@@ -5,32 +5,29 @@ import time
 TRUST_SECONDS = 30 * 24 * 60 * 60
 
 
-def scan(table):
+def query(table):
     last_key = None
     while True:
-        request = {"ConsistentRead": True}
+        request = {
+            "ConsistentRead": True,
+            "KeyConditionExpression": "#collection = :collection",
+            "ExpressionAttributeNames": {"#collection": "collection"},
+            "ExpressionAttributeValues": {":collection": "all"},
+        }
         if last_key:
             request["ExclusiveStartKey"] = last_key
-        response = table.scan(**request)
+        response = table.query(**request)
         yield from response["Items"]
         last_key = response.get("LastEvaluatedKey")
         if not last_key:
             return
 
 
-def active_trusts(state, items, now):
+def active_trusts(items, now):
     trusted = {}
     for item in items:
         if not item["id"].startswith("trust#"):
             continue
-        if "expires" not in item:
-            item = state.update_item(
-                Key={"id": item["id"]},
-                UpdateExpression="SET expires = if_not_exists(expires, :expires)",
-                ConditionExpression="attribute_exists(id)",
-                ExpressionAttributeValues={":expires": now + TRUST_SECONDS},
-                ReturnValues="ALL_NEW",
-            )["Attributes"]
         if int(item["expires"]) > now:
             trusted[item["id"][6:]] = int(item["expires"])
     return trusted
@@ -39,7 +36,7 @@ def active_trusts(state, items, now):
 def recommendations(table, now=None):
     now = int(time.time()) if now is None else now
     result = {}
-    for item in scan(table):
+    for item in query(table):
         if int(item["expires"]) <= now:
             continue
         seen = set()
@@ -53,10 +50,7 @@ def recommendations(table, now=None):
                 continue
             seen.add(str(ip))
         for address in seen:
-            recorded = int(item.get(
-                "recorded_at_ns",
-                int(item.get("recorded_at", int(item["expires"]) - 30 * 24 * 60 * 60)) * 1_000_000_000,
-            ))
+            recorded = int(item["recorded_at_ns"])
             summary = result.setdefault(address, {"count": 0, "last_expires": 0, "last_seen": 0})
             summary["count"] += 1
             summary["last_expires"] = max(summary["last_expires"], int(item["expires"]))
@@ -97,6 +91,7 @@ def unblock(client, pool_id, state, evidence, address):
     current = recommendations(evidence)
     summary = current.get(cidr.split("/")[0])
     state.put_item(Item={
+        "collection": "all",
         "id": f"block#{cidr}", "status": "suppressed",
         "last_seen": summary["last_seen"] if summary else 0,
         "expires": summary["last_expires"] if summary else int(time.time()) + 30 * 24 * 60 * 60,
@@ -106,16 +101,16 @@ def unblock(client, pool_id, state, evidence, address):
 
 def trust(client, pool_id, state, evidence, address):
     cidr = host_range(address)
-    item = state.get_item(Key={"id": f"block#{cidr}"}, ConsistentRead=True).get("Item")
+    item = state.get_item(Key={"collection": "all", "id": f"block#{cidr}"}, ConsistentRead=True).get("Item")
     if not item or item.get("status") not in ("active", "pending"):
         raise ValueError("Only dashboard-managed blocks can be trusted")
-    state.put_item(Item={"id": f"trust#{cidr}", "expires": int(time.time()) + TRUST_SECONDS})
+    state.put_item(Item={"collection": "all", "id": f"trust#{cidr}", "expires": int(time.time()) + TRUST_SECONDS})
     reconcile(client, pool_id, state, evidence)
 
 
 def untrust(client, pool_id, state, evidence, address):
     cidr = host_range(address)
-    key = {"id": f"trust#{cidr}"}
+    key = {"collection": "all", "id": f"trust#{cidr}"}
     if not state.get_item(Key=key, ConsistentRead=True).get("Item"):
         raise ValueError("This address is not trusted")
     state.delete_item(Key=key)
@@ -128,20 +123,11 @@ def reconcile(client, pool_id, state, evidence):
     exceptions = risk.get("RiskExceptionConfiguration") or {}
     blocked = exceptions.get("BlockedIPRangeList") or []
     allowed = [ipaddress.ip_network(item, strict=False) for item in exceptions.get("SkippedIPRangeList") or []]
-    items = list(scan(state))
+    items = list(query(state))
     records = {item["id"][6:]: item for item in items if item["id"].startswith("block#")}
-    trusted = active_trusts(state, items, int(time.time()))
+    trusted = active_trusts(items, int(time.time()))
     suppressed = {}
     for cidr, item in records.items():
-        if item.get("status") == "removing":
-            summary = current.get(cidr.split("/")[0])
-            item = {
-                "id": item["id"], "status": "suppressed",
-                "last_seen": summary["last_seen"] if summary else 0,
-                "expires": summary["last_expires"] if summary else int(time.time()) + 30 * 24 * 60 * 60,
-            }
-            state.put_item(Item=item)
-            records[cidr] = item
         if item.get("status") == "suppressed":
             summary = current.get(cidr.split("/")[0])
             if not summary or summary["last_seen"] <= int(item["last_seen"]):
@@ -164,22 +150,22 @@ def reconcile(client, pool_id, state, evidence):
     new_blocks = set(selected) - set(blocked)
     for cidr in selected:
         if cidr not in records or records[cidr].get("status") != "active":
-            state.put_item(Item={"id": f"block#{cidr}", "status": "pending"})
+            state.put_item(Item={"collection": "all", "id": f"block#{cidr}", "status": "pending"})
     if set(updated) != set(blocked):
         set_blocked(client, pool_id, risk, updated)
     for cidr in selected:
         if cidr in new_blocks:
             state.update_item(
-                Key={"id": f"block#{cidr}"}, UpdateExpression="SET #status = :active, blocked_at = :now",
+                Key={"collection": "all", "id": f"block#{cidr}"}, UpdateExpression="SET #status = :active, blocked_at = :now",
                 ExpressionAttributeNames={"#status": "status"},
                 ExpressionAttributeValues={":active": "active", ":now": int(time.time())},
             )
         elif cidr not in records or records[cidr].get("status") != "active":
             state.update_item(
-                Key={"id": f"block#{cidr}"}, UpdateExpression="SET #status = :active",
+                Key={"collection": "all", "id": f"block#{cidr}"}, UpdateExpression="SET #status = :active",
                 ExpressionAttributeNames={"#status": "status"}, ExpressionAttributeValues={":active": "active"},
             )
     for cidr, item in records.items():
         if cidr not in selected and item.get("status") != "suppressed":
-            state.delete_item(Key={"id": item["id"]})
+            state.delete_item(Key={"collection": "all", "id": item["id"]})
     return len(set(blocked) - set(updated))

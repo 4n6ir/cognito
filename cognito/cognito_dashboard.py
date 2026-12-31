@@ -35,13 +35,16 @@ class CognitoDashboardStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        state = dynamodb.Table(
-            self, "DashboardState",
-            partition_key=dynamodb.Attribute(name="id", type=dynamodb.AttributeType.STRING),
+        query_state = dynamodb.Table(
+            self, "DashboardStateQuery",
+            table_name="cognito-dashboard-state-query",
+            partition_key=dynamodb.Attribute(name="collection", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="id", type=dynamodb.AttributeType.STRING),
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             time_to_live_attribute="expires",
             removal_policy=RemovalPolicy.RETAIN,
         )
+        CfnOutput(self, "DashboardStateQueryTable", value=query_state.table_name)
         replica_secret = self.format_arn(
             service="secretsmanager", region="us-west-2", resource="secret",
             resource_name=Fn.select(6, Fn.split(":", credentials.secret_arn)),
@@ -60,19 +63,23 @@ class CognitoDashboardStack(Stack):
             ),
             environment={
                 "USER_POOL_ID": user_pool.ref,
-                "STATE_TABLE": state.table_name,
-                "THREAT_TABLE": "cognito-unconfirmed-signup-evidence",
-                "FEEDBACK_TABLE": "cognito-ses-feedback",
+                "STATE_TABLE": query_state.table_name,
+                "THREAT_TABLE": "cognito-unconfirmed-signup-evidence-query",
+                "FEEDBACK_TABLE": "cognito-ses-feedback-query",
                 "PRIMARY_SECRET": credentials.secret_arn,
                 "REPLICA_SECRET": replica_secret,
             },
             log_group=logs.LogGroup(
                 self, "DashboardLogs",
-                retention=logs.RetentionDays.ONE_MONTH,
+                retention=logs.RetentionDays.THIRTEEN_MONTHS,
                 removal_policy=RemovalPolicy.RETAIN,
             ),
         )
-        state.grant_read_write_data(function)
+        function.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem",
+                     "dynamodb:DeleteItem", "dynamodb:Query"],
+            resources=[query_state.table_arn],
+        ))
         function.add_to_role_policy(iam.PolicyStatement(
             actions=["secretsmanager:GetSecretValue"],
             resources=[credentials.secret_arn, replica_secret],
@@ -122,10 +129,10 @@ class CognitoDashboardStack(Stack):
                 conditions={"StringEquals": {"kms:ViaService": f"cognito-idp.{region}.{self.url_suffix}"}},
             ))
             function.add_to_role_policy(iam.PolicyStatement(
-                actions=["dynamodb:Scan"],
+                actions=["dynamodb:Query"],
                 resources=[self.format_arn(
                     service="dynamodb", region=region, resource="table",
-                    resource_name="cognito-ses-feedback", arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+                    resource_name="cognito-ses-feedback-query", arn_format=ArnFormat.SLASH_RESOURCE_NAME,
                 )],
             ))
         primary_pool_arn = self.format_arn(
@@ -138,10 +145,10 @@ class CognitoDashboardStack(Stack):
             resources=[primary_pool_arn],
         ))
         function.add_to_role_policy(iam.PolicyStatement(
-            actions=["dynamodb:Scan"],
+            actions=["dynamodb:Query"],
             resources=[self.format_arn(
                 service="dynamodb", region="us-east-1", resource="table",
-                resource_name="cognito-unconfirmed-signup-evidence", arn_format=ArnFormat.SLASH_RESOURCE_NAME,
+                resource_name="cognito-unconfirmed-signup-evidence-query", arn_format=ArnFormat.SLASH_RESOURCE_NAME,
             )],
         ))
         url = lambda_.CfnUrl(self, "Url", target_function_arn=function.function_arn, auth_type="AWS_IAM")

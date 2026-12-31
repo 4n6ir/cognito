@@ -60,6 +60,7 @@ def handler(event, context):
             }
             events = list(signup_events(pool_id, username))
             item = {
+                "collection": "all",
                 "account_id": attributes["sub"],
                 "username": username,
                 "recorded_at": recorded_at,

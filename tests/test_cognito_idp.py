@@ -304,7 +304,7 @@ class RegistrationWafTest(unittest.TestCase):
             "ResourceArn": {"Fn::GetAtt": ["UserPool", "Arn"]},
             "WebACLArn": {"Fn::GetAtt": ["RegistrationWebAcl", "Arn"]},
         })
-        reputation, *rate_rules = self.acl["Rules"]
+        reputation, *rate_rules = self.acl["Rules"][:3]
         self.assertEqual(reputation["OverrideAction"], {"None": {}})
         managed = reputation["Statement"]["ManagedRuleGroupStatement"]
         self.assertEqual(managed["Name"], "AWSManagedRulesAmazonIpReputationList")
@@ -355,7 +355,7 @@ class RegistrationWafTest(unittest.TestCase):
 
         scopes = [
             rule["Statement"]["RateBasedStatement"]["ScopeDownStatement"]
-            for rule in self.acl["Rules"][1:]
+            for rule in self.acl["Rules"][1:3]
         ]
         for method, path, operation, expected in (
             ("POST", "/signup", "", (True, False)),
@@ -381,6 +381,75 @@ class RegistrationWafTest(unittest.TestCase):
                     expected,
                 )
 
+    def test_bot_control_and_signup_captcha(self):
+        anonymous, bot, captcha = self.acl["Rules"][3:]
+        self.assertEqual(anonymous["Name"], "AnonymousIpList")
+        self.assertEqual(anonymous["OverrideAction"], {"Count": {}})
+        anonymous_group = anonymous["Statement"]["ManagedRuleGroupStatement"]
+        self.assertEqual(anonymous_group["Name"], "AWSManagedRulesAnonymousIpList")
+        self.assertEqual(anonymous_group["RuleActionOverrides"], [
+            {"Name": "AnonymousIPList", "ActionToUse": {"Count": {}}},
+            {"Name": "HostingProviderIPList", "ActionToUse": {"Count": {}}},
+        ])
+        self.assertEqual(bot["Name"], "BotControl")
+        managed = bot["Statement"]["ManagedRuleGroupStatement"]
+        self.assertEqual(managed["Name"], "AWSManagedRulesBotControlRuleSet")
+        self.assertEqual(managed["ManagedRuleGroupConfigs"], [
+            {"AWSManagedRulesBotControlRuleSet": {"InspectionLevel": "COMMON"}},
+        ])
+        self.assertEqual(managed["RuleActionOverrides"], [
+            {"Name": "SignalNonBrowserUserAgent", "ActionToUse": {"Count": {}}},
+        ])
+        self.assertEqual(
+            [s["NotStatement"]["Statement"]["ByteMatchStatement"]["SearchString"]
+             for s in managed["ScopeDownStatement"]["AndStatement"]["Statements"]],
+            ["AssociateSoftwareToken", "VerifySoftwareToken"],
+        )
+        self.assertEqual(captcha["Action"], {"Captcha": {}})
+        statements = captcha["Statement"]["AndStatement"]["Statements"]
+        def matches(statement, method, path, host, accept, operation):
+            if "AndStatement" in statement:
+                return all(matches(s, method, path, host, accept, operation)
+                           for s in statement["AndStatement"]["Statements"])
+            if "OrStatement" in statement:
+                return any(matches(s, method, path, host, accept, operation)
+                           for s in statement["OrStatement"]["Statements"])
+            if "NotStatement" in statement:
+                return not matches(statement["NotStatement"]["Statement"], method, path, host, accept, operation)
+            match = statement["ByteMatchStatement"]
+            field = match["FieldToMatch"]
+            if "UriPath" in field:
+                value = path
+            elif "Method" in field:
+                value = method
+            else:
+                value = {"host": host.lower(), "accept": accept.lower(),
+                         "x-amzn-cognito-operation-name": operation}[field["SingleHeader"]["Name"]]
+            return (match["SearchString"] in value if match["PositionalConstraint"] == "CONTAINS"
+                    else match["SearchString"] == value)
+
+        scope = captcha["Statement"]
+        for method, path, host, accept, operation, expected in (
+            ("GET", "/signup", "auth.4n6ir.com", "text/html", "", True),
+            ("GET", "/login", "auth.4n6ir.com", "text/html", "", True),
+            ("POST", "/login", "auth.4n6ir.com", "text/html", "", False),
+            ("GET", "/login/continue", "auth.4n6ir.com", "text/html", "", False),
+            ("POST", "/signup", "auth.4n6ir.com", "application/json", "", False),
+            ("GET", "/signup", "auth.4n6ir.com", "application/json", "", False),
+            ("POST", "/signup/confirm", "auth.4n6ir.com", "text/html", "", False),
+            ("POST", "/signup", "other.example", "text/html", "", False),
+            ("POST", "/", "auth.4n6ir.com", "application/json", "SignUp", False),
+            ("POST", "/signup", "auth.4n6ir.com", "application/json", "AssociateSoftwareToken", False),
+            ("POST", "/signup", "auth.4n6ir.com", "application/json", "VerifySoftwareToken", False),
+        ):
+            with self.subTest(method=method, path=path, host=host, operation=operation):
+                self.assertEqual(matches(scope, method, path, host, accept, operation), expected)
+        self.assertEqual(
+            {s["NotStatement"]["Statement"]["ByteMatchStatement"]["SearchString"]
+             for s in statements if "NotStatement" in s},
+            {"AssociateSoftwareToken", "VerifySoftwareToken"},
+        )
+
     def test_logging_keeps_blocked_and_counted_requests_without_sensitive_fields(self):
         logging = next(iter(
             self.template.find_resources("AWS::WAFv2::LoggingConfiguration").values()
@@ -393,6 +462,7 @@ class RegistrationWafTest(unittest.TestCase):
                 "Conditions": [
                     {"ActionCondition": {"Action": "BLOCK"}},
                     {"ActionCondition": {"Action": "COUNT"}},
+                    {"ActionCondition": {"Action": "CAPTCHA"}},
                 ],
             }],
         })
@@ -401,6 +471,12 @@ class RegistrationWafTest(unittest.TestCase):
             *[{"SingleHeader": {"Name": name}}
               for name in ("authorization", "cookie", "referer")],
         ])
+        log_groups = self.template.find_resources("AWS::Logs::LogGroup").values()
+        self.assertTrue(log_groups)
+        self.assertTrue(all(
+            log_group["Properties"]["RetentionInDays"] == 400
+            for log_group in log_groups
+        ))
         for resource in [self.acl, *self.acl["Rules"]]:
             self.assertTrue(resource["VisibilityConfig"]["CloudWatchMetricsEnabled"])
             self.assertFalse(resource["VisibilityConfig"]["SampledRequestsEnabled"])
@@ -426,6 +502,14 @@ class UnconfirmedCleanupTest(unittest.TestCase):
     def test_uses_python_315_arm64(self):
         self.assertEqual(self.function["Properties"]["Runtime"], "python3.15")
         self.assertEqual(self.function["Properties"]["Architectures"], ["arm64"])
+
+    def test_log_group_retention_is_thirteen_months(self):
+        log_group = next(
+            resource for logical_id, resource in self.resources.items()
+            if resource["Type"] == "AWS::Logs::LogGroup"
+            and logical_id.startswith("UnconfirmedUserCleanupLogs")
+        )
+        self.assertEqual(log_group["Properties"]["RetentionInDays"], 400)
 
     def setUp(self):
         self.client = Mock()
@@ -502,6 +586,7 @@ class UnconfirmedCleanupTest(unittest.TestCase):
         with patch("time.time_ns", return_value=1000_000_000_000):
             self.assertEqual(self.handler({}, None), {"deleted": 1})
         item = self.table.put_item.call_args.kwargs["Item"]
+        self.assertEqual(item["collection"], "all")
         self.assertEqual(item["account_id"], "account-sub")
         self.assertEqual(item["recorded_at"], 1000)
         self.assertEqual(item["recorded_at_ns"], 1000_000_000_000)
@@ -614,6 +699,7 @@ class UnconfirmedCleanupTest(unittest.TestCase):
     def test_primary_schedule_and_permissions_are_scoped_to_the_pool(self):
         properties = self.function["Properties"]
         self.assertEqual(properties["Environment"]["Variables"]["USER_POOL_ID"], {"Ref": "UserPool"})
+        self.assertEqual(sum(resource["Type"] == "AWS::DynamoDB::Table" for resource in self.resources.values()), 1)
         table = next(
             resource for resource in self.resources.values()
             if resource["Type"] == "AWS::DynamoDB::Table"
@@ -623,6 +709,11 @@ class UnconfirmedCleanupTest(unittest.TestCase):
             {"AttributeName": "expires", "Enabled": True},
         )
         self.assertEqual(table["DeletionPolicy"], "Retain")
+        self.assertEqual(table["Properties"]["TableName"], "cognito-unconfirmed-signup-evidence-query")
+        self.assertEqual(table["Properties"]["KeySchema"], [
+            {"AttributeName": "collection", "KeyType": "HASH"},
+            {"AttributeName": "account_id", "KeyType": "RANGE"},
+        ])
         self.assertEqual(properties["Timeout"], 900)
         self.assertEqual(properties["ReservedConcurrentExecutions"], 1)
         rules = [
@@ -725,6 +816,22 @@ class LoggingAndIssuerTest(unittest.TestCase):
         )
         dashboard_template = Template.from_stack(dashboard).to_json()
         dashboard_resources = dashboard_template["Resources"]
+        dashboard_log_group = next(
+            resource for resource in dashboard_resources.values()
+            if resource["Type"] == "AWS::Logs::LogGroup"
+        )
+        self.assertEqual(dashboard_log_group["Properties"]["RetentionInDays"], 400)
+        self.assertEqual(sum(resource["Type"] == "AWS::DynamoDB::Table" for resource in dashboard_resources.values()), 1)
+        query_table = next(
+            resource for resource in dashboard_resources.values()
+            if resource["Type"] == "AWS::DynamoDB::Table"
+            and resource["Properties"].get("TableName") == "cognito-dashboard-state-query"
+        )
+        self.assertEqual(query_table["Properties"]["KeySchema"], [
+            {"AttributeName": "collection", "KeyType": "HASH"},
+            {"AttributeName": "id", "KeyType": "RANGE"},
+        ])
+        self.assertNotIn("dynamodb:Scan", json.dumps(dashboard_resources))
         cleanup_rule = next(
             resource for resource in dashboard_resources.values()
             if resource["Type"] == "AWS::Events::Rule"
@@ -1139,6 +1246,10 @@ class LoggingAndIssuerTest(unittest.TestCase):
                 if resource["Type"] == "AWS::Logs::LogGroup"
                 and name.startswith("UserPoolSecurityLogs")
             )
+            self.assertEqual(
+                resources[log_group_id]["Properties"]["RetentionInDays"],
+                400,
+            )
             delivery = next(
                 resource for resource in resources.values()
                 if resource["Type"] == "AWS::Cognito::LogDeliveryConfiguration"
@@ -1438,6 +1549,15 @@ class SesDomainTest(unittest.TestCase):
         )
         for stack in (domain, replica):
             resources = Template.from_stack(stack).to_json()["Resources"]
+            log_groups = [
+                resource for resource in resources.values()
+                if resource["Type"] == "AWS::Logs::LogGroup"
+            ]
+            self.assertTrue(log_groups)
+            self.assertTrue(all(
+                log_group["Properties"]["RetentionInDays"] == 400
+                for log_group in log_groups
+            ))
             self.assertFalse(any(
                 resource["Type"] == "AWS::CloudWatch::Alarm"
                 for resource in resources.values()
@@ -1494,6 +1614,12 @@ class SesDomainTest(unittest.TestCase):
                 resource for resource in resources.values()
                 if resource["Type"] == "AWS::DynamoDB::Table"
             )
+            self.assertEqual(sum(resource["Type"] == "AWS::DynamoDB::Table" for resource in resources.values()), 1)
+            self.assertEqual(table["Properties"]["TableName"], "cognito-ses-feedback-query")
+            self.assertEqual(table["Properties"]["KeySchema"], [
+                {"AttributeName": "collection", "KeyType": "HASH"},
+                {"AttributeName": "event_id", "KeyType": "RANGE"},
+            ])
             self.assertEqual(table["Properties"]["TimeToLiveSpecification"], {
                 "AttributeName": "expires", "Enabled": True,
             })
@@ -1527,6 +1653,7 @@ class SesFeedbackWorkerTest(unittest.TestCase):
         }
         self.handler({"Records": [{"body": json.dumps(message)}]}, None)
         item = self.table.put_item.call_args.kwargs["Item"]
+        self.assertEqual(item["collection"], "all")
         self.assertEqual(item["event_id"], "event-id")
         self.assertEqual(item["recipients"], ["person@example.com"])
         self.assertEqual(item["subtype"], "Permanent/General")

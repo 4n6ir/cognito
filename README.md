@@ -160,7 +160,8 @@ pool using Cognito before connecting CloudFront. Sign-in uses authorization
 code + PKCE, a single-use state value, and server-side session records with
 secure, HTTP-only cookies. Cognito's `userInfo` endpoint validates the access
 token and supplies the user identity; the dashboard checks live group
-membership on every request. Sessions expire after at most 15 minutes. Group
+membership on every request and displays the email returned by `userInfo`
+beside Sign out. Sessions expire after at most 15 minutes. Group
 reads fall back to `us-west-2` if the primary is unavailable; replication is
 eventually consistent, so recent membership changes might not immediately
 appear there. All changes to group membership and IP blocks require the
@@ -193,8 +194,7 @@ unblocked IP to be blocked again. External blocks are retained only while
 capacity remains; newer signup IPs take priority.
 The Blocked view shows the block time (when recorded) and evidence
 expiry. The Trust button excludes a dashboard-managed IP from automatic
-blocking for 30 days, or until trust is removed. Existing trust entries without
-an expiry receive a 30-day expiry when first read after this update. Trust does
+blocking for 30 days, or until trust is removed. Trust does
 not create a Cognito allow exception or override external blocks or other
 threat protections. After trust expires, remaining signup evidence can cause
 the IP to be blocked again at the next reconciliation.
@@ -207,6 +207,17 @@ overwrite one another. Reconciliation requires `us-east-2` and the primary
 pool to be available.
 The dashboard state table is retained on stack deletion; remove managed
 blocks before deleting the stack or its reconciliation schedule.
+Active and pending block ownership records have no TTL: their ownership is
+needed until reconciliation removes the corresponding Cognito block.
+Login flows expire after 10 minutes, sessions after at most 15 minutes,
+and trust records after 30 days.
+
+The dashboard uses strongly consistent DynamoDB queries against
+`cognito-dashboard-state-query` and `cognito-unconfirmed-signup-evidence-query`;
+both regional feedback tables are named `cognito-ses-feedback-query`.
+Each uses a shared partition key and the original record identifier as its
+sort key. This supports query pagination and strong consistency but is intended
+for this application's modest write and read volume, not unbounded throughput.
 
 Configure the CloudFront distribution in the Domains account with the Lambda
 URL origin and OAC **always sign**, disable caching
@@ -340,7 +351,7 @@ dashboard reconciliation.
 Each regional SES
 configuration publishes bounce, complaint, rejection, and delivery-delay
 events to EventBridge, then an encrypted SQS queue and Lambda store feedback
-in the regional `cognito-ses-feedback` DynamoDB table. Records expire after
+in the regional `cognito-ses-feedback-query` DynamoDB table. Records expire after
 90 days; DynamoDB removes expired records asynchronously. The table stores
 recipient addresses, so access must be restricted. Failed events are retained
 in the regional dead-letter queue for 14 days. Monitor queue depth and test
@@ -458,14 +469,16 @@ and can bypass MFA, so they are not enabled here.
 
 `CognitoIdpStack` attaches one regional AWS WAF web ACL directly to the primary
 `us-east-1` pool, protecting all app clients together. The default action
-is Allow. Only registration and registration-code resend requests enter these
-rules, in priority order:
+is Allow. The rules run in priority order:
 
 | Rule | Scope | Action |
 | --- | --- | --- |
 | `RegistrationIpReputation` | AWS Amazon IP reputation list, scoped to signup and resend requests | AWS defaults: block reputation/reconnaissance matches; count the DDoS IP list |
 | `SignupRateLimit` | Managed Login `POST /signup` or Cognito API `SignUp` | Block above approximately 10 requests per source IP per 5 minutes |
 | `ResendCodeRateLimit` | Managed Login `/signup/confirm/resend-code`, `/resendcode` (including GET, which sends a code), or Cognito API `ResendConfirmationCode` | Block above approximately 10 requests per source IP per 5 minutes |
+| `AnonymousIpList` | AWS Anonymous IP list, all requests to the primary pool | Count anonymous IP and hosting-provider matches |
+| `BotControl` | All requests to the primary pool, excluding TOTP setup operations | AWS Bot Control Common defaults, except `SignalNonBrowserUserAgent` is Count |
+| `LoginSignupCaptcha` | HTML GET `https://auth.4n6ir.com/login` and `/signup`, excluding TOTP operations | CAPTCHA |
 
 API operations are matched using Cognito's `x-amzn-cognito-operation-name`
 header, not request bodies. Browser paths are URL-decoded and normalized.
@@ -479,18 +492,38 @@ The Managed Login v2 resend form posts to `/signup/confirm/resend-code`.
 The confirmation form posts to `/signup/confirm`, which is deliberately not
 rate-limited.
 
-Sign-in, confirmation-code submission, password resets, TOTP enrollment,
-passkeys, and token refresh are outside these scopes. No CAPTCHA, paid Bot
-Control, country restrictions, or blanket VPN blocking is configured. The
-read-only `us-west-2` replica has no registration WAF association; these rules
-do not provide general sign-in protection during normal operation or failover.
+The CAPTCHA is shown when the browser loads the login or signup page as HTML.
+`/signup` can be opened directly, so both paths are covered; one solve covers
+both until the WAF token's immunity period (default 5 minutes) expires.
+Managed Login can also navigate between pages without a full HTML page load;
+those requests do not display the CAPTCHA. Login and signup POSTs and Cognito
+API requests are not covered, so scripts can skip it. Test the complete login,
+signup, and TOTP flow.
+Bot Control also inspects sign-in and API requests. All clients are expected to
+be web browsers, so `CategoryHttpLibrary` blocks scripts and HTTP libraries.
+Before adding a mobile app or a service that calls the Cognito API, override it
+to Count and test that client. `SignalNonBrowserUserAgent` is in Count.
+Managed Login calls `AssociateSoftwareToken` and `VerifySoftwareToken` with its
+own SDK client, which Bot Control treats as a bot, so both are excluded.
+Without the exclusion, TOTP setup fails with "Invalid input".
+Review logs and test real clients before deploying blocking actions. No
+country restrictions or blanket VPN blocking is configured. The
+read-only `us-west-2` replica has no WAF association, so these rules do not
+protect requests routed there during failover.
+
+Anonymous IP Count matches can include legitimate VPN, proxy, and hosting
+traffic. Review the rule labels and logs before deciding whether to block
+either rule. The group-level Count override also prevents future rules in
+the managed group from blocking by default.
 
 CloudWatch metrics are enabled for the ACL and every rule. The
 `RegistrationWebAclArn` and `RegistrationWafLogGroup` stack outputs identify
-the resources. Blocked and counted matches are logged for 30 days in
+the resources. Blocked, counted, and CAPTCHA matches are logged for 13 months in
 `aws-waf-logs-CognitoIdpStack-registration`; ordinary allowed traffic is dropped.
 Query strings and authorization, cookie, and referer headers are redacted,
 and sampled requests are disabled. The log group is retained on stack removal.
+Cognito security, Route 53 query, SES feedback, dashboard, and cleanup Lambda
+log groups are also retained for 13 months.
 
 For initial rollout or rule changes, deploy the rules in Count mode first
 (the managed group's override and both rate-rule actions), inspect matches
@@ -502,10 +535,13 @@ Do not add broad CAPTCHA rules: they can break Managed Login TOTP registration.
 See [Cognito WAF integration](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-waf.html)
 and [Managed Login endpoints](https://docs.aws.amazon.com/cognito/latest/developerguide/managed-login-endpoints.html).
 
-At current pay-as-you-go prices, the ACL and these three rules cost about
-$8/month, plus $0.60 per million inspected requests and CloudWatch logging.
+Through January 31, 2027, Bot Control Common costs $10/month per ACL, plus
+request fees after the first 10 million requests per month. CAPTCHA attempts
+and the additional WAF rules also incur charges, in addition to the ACL,
+request and CloudWatch logging costs.
 AWS lists a February 1, 2027 pricing change to $0.01 per protected resource-hour
-(about $7.30/month), plus requests, without separate ACL/rule charges.
+(about $7.30/month), plus requests, including Bot Control Common and CAPTCHA
+without separate ACL/rule charges for standard pay-as-you-go customers.
 Check [AWS WAF pricing](https://aws.amazon.com/waf/pricing/) before estimating
 costs. Cleanup below does not undo signup MAUs; WAF aims to prevent unwanted
 registrations before creation, but is not a guarantee against bot costs.
@@ -548,7 +584,7 @@ deleted users are skipped; unexpected failures fail the invocation rather than
 reporting success. Check Lambda error/throttle metrics and its 30-day log group.
 Logs contain counts, not usernames or email addresses. If a large backlog
 exceeds the execution window, completed deletions remain in effect and retries
-or the next night's scan process remaining registrations.
+or the next scheduled run processes remaining registrations.
 
 ## Point-in-time recovery
 
